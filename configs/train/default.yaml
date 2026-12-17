@@ -1,0 +1,35 @@
+defaults:
+  - ../data/perturb_seq.yaml
+  - ../model/geneflow_base.yaml
+
+train:
+  batch_size: 512
+  max_epochs: 200
+  patience: 20                  # early stopping on the validation lines
+  lr: 1.0e-4
+  weight_decay: 1.0e-4
+  scheduler: cosine
+  warmup_steps: 1000
+  grad_clip: 1.0
+  device: cuda
+  num_workers: 8
+  checkpoint_dir: checkpoints
+  # Lines differ 8-fold in perturbation count; weight the loss so K562 does not dominate.
+  balance_cell_lines: true
+
+split:
+  strategy: leave_one_line_out
+  n_val_lines: 1
+  held_out_line: HepG2          # overridden per fold by `--held-out-line`
+  seed: 0
+
+eval:
+  metrics: [population_wasserstein, delta_correlation, differential_expression_overlap, perturbation_discrimination]
+  top_k_de: 100
+  ablate_conditioning: true
+
+logging:
+  level: INFO
+  wandb:
+    enabled: false
+    project: geneflow

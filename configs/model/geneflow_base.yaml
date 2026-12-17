@@ -1,0 +1,58 @@
+model:
+  encoder:
+    name: uce                    # uce | se600m
+    latent_dim: 1280
+    checkpoint: null             # local path to the foundation-model weights
+    protein_embeddings: null
+
+  decoder:
+    hidden_dims: [1024, 1024]
+    likelihood: nb               # nb | gaussian
+    dropout: 0.1
+    n_genes: 4000
+
+  velocity_field:
+    width: 1024
+    depth: 6
+    time_dim: 128
+    dropout: 0.0
+    condition_on_source: true
+
+  flow:
+    sigma: 0.0                   # width of the probability path around the interpolant
+    coupling: independent        # independent | minibatch_ot
+    time_sampler: uniform        # uniform | logit_normal
+
+  sampling:
+    n_steps: 50
+    method: midpoint             # euler | midpoint
+
+conditioning:
+  append_coverage: true
+  standardise: true
+  sources:
+    cell_embedding:
+      enabled: true
+      include_dispersion: true
+    tf_activity:
+      enabled: true
+      method: ulm                # decoupleR method over CollecTRI
+      network: collectri
+    string:
+      enabled: true
+      dim: 128
+      min_score: 700
+      method: node2vec
+    go:
+      enabled: true
+      dim: 64
+      min_genes: 10
+      namespaces: [biological_process, molecular_function]
+    depmap:
+      enabled: true
+      dim: 64
+      gene_effect: null
+    esmc:
+      enabled: true
+      dim: 960
+      embeddings: null

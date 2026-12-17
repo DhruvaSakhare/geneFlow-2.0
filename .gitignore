@@ -1,0 +1,24 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+
+# data and artefacts (never commit raw Perturb-seq or model weights)
+data/
+!data/.gitkeep
+checkpoints/
+outputs/
+runs/
+wandb/
+*.h5ad
+*.ckpt
+*.pt
+.venv/

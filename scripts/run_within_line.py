@@ -31,6 +31,7 @@ from pathlib import Path
 import numpy as np
 import yaml
 
+from geneflow.data.gene_lists import read_gene_list
 from geneflow.data.harmonise import GeneSpacePolicy, build_gene_space
 from geneflow.data.loaders import dataset_feature_axis, load_populations
 from geneflow.data.multi import merge_populations
@@ -108,6 +109,12 @@ def main() -> int:
     parser.add_argument("--max-cells-per-group", type=int, default=50)
     parser.add_argument("--n-cells", type=int, default=100)
     parser.add_argument("--top-k", type=int, default=50)
+    parser.add_argument(
+        "--gene-space",
+        default=None,
+        help="a JSON gene list to restrict the axis to, instead of the datasets' intersection. "
+        "Both earlier runs of this comparison were OOM-killed at the full axis.",
+    )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
@@ -128,6 +135,20 @@ def main() -> int:
             policy=GeneSpacePolicy.INTERSECTION,
         ).genes
     )
+    if args.gene_space:
+        requested = read_gene_list(args.gene_space)
+        available = set(gene_space)
+        gene_space = [gene for gene in requested if gene in available]
+        if not gene_space:
+            raise SystemExit(
+                f"none of {args.gene_space}'s {len(requested)} genes are in the shared axis"
+            )
+        logger.info(
+            "gene axis restricted to %d of %s's %d genes",
+            len(gene_space),
+            args.gene_space,
+            len(requested),
+        )
     logger.info("gene axis: %d genes", len(gene_space))
     data = merge_populations(load_populations(specs, gene_space=gene_space), specs)
 

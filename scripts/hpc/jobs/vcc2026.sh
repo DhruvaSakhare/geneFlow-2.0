@@ -11,6 +11,10 @@
 # The competition's own ten metrics, on our data and our splits. Unblocked by the counts-path
 # check passing at Spearman 0.9659.
 set -e
+# Unbuffered, so progress and partial tables are visible in the log while the job runs rather
+# than only when the process exits. A long job that prints nothing is indistinguishable from a
+# hung one, and this session wasted several checks on that.
+export PYTHONUNBUFFERED=1
 cd /work3/s225191/geneflow2/code
 P=/work3/s225191/geneflow2/venv/bin/python
 D=/work3/s225191/geneflow2/data

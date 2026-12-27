@@ -14,6 +14,10 @@
 #
 # all-mpnet-base-v2 runs locally on CPU, so no text leaves the cluster.
 set -e
+# Unbuffered, so progress and partial tables are visible in the log while the job runs rather
+# than only when the process exits. A long job that prints nothing is indistinguishable from a
+# hung one, and this session wasted several checks on that.
+export PYTHONUNBUFFERED=1
 cd /work3/s225191/geneflow2/code
 export HF_HOME=/work3/s225191/geneflow2/.hf
 export TOKENIZERS_PARALLELISM=false

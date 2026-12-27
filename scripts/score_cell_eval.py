@@ -120,6 +120,8 @@ def main() -> int:
         predicted_blocks, predicted_labels = [], []
         real_blocks, real_labels = [], []
         covered = 0
+        clamped = 0
+        total_values = 0
         for gene in sorted(test_genes):
             request = PredictionRequest(
                 cell_line=line, target_gene=gene, control=control, n_cells=args.n_cells
@@ -129,7 +131,16 @@ def main() -> int:
             except KeyError:
                 continue
             covered += 1
-            predicted_blocks.append(np.asarray(block))
+            # Clamp at zero before scoring. The arms add a predicted shift to real control counts,
+            # and a shift more negative than a gene's control count produces a negative value,
+            # which prepare_counts refuses outright. Clamping is not free -- it biases the
+            # prediction upward exactly where the model predicts the strongest knockdown, which is
+            # where it is most confident -- so the clamped fraction is reported alongside the
+            # scores rather than applied silently.
+            raw = np.asarray(block)
+            clamped += int((raw < 0).sum())
+            total_values += raw.size
+            predicted_blocks.append(np.clip(raw, 0.0, None))
             predicted_labels += [gene] * len(block)
 
             truth = test.perturbed[next(k for k in test.perturbed if k.target_gene == gene)]
@@ -153,6 +164,9 @@ def main() -> int:
             counts_mode=args.counts_mode,
         )
         scores["genes_covered"] = float(covered)
+        scores["pct_values_clamped"] = (
+            100.0 * clamped / total_values if total_values else 0.0
+        )
         results[kind] = scores
         logger.info("%s: scored %d of %d genes", kind, covered, len(test_genes))
 
@@ -160,7 +174,7 @@ def main() -> int:
     width = max(len(m) for m in VCC2026_METRICS) + 2
     header = "".join(f"{kind:>18}" for kind in args.kinds)
     print(f"{'metric':<{width}}{header}")
-    for metric in (*VCC2026_METRICS, "genes_covered"):
+    for metric in (*VCC2026_METRICS, "genes_covered", "pct_values_clamped"):
         row = "".join(
             f"{results[kind].get(metric, float('nan')):>18.4f}" for kind in args.kinds
         )

@@ -14,6 +14,10 @@
 # Sizing is measured, not copied: the comparable job used 20.6 GB against the 256 GB a training
 # template asked for. 8 x 6 GB leaves room without holding a node hostage.
 set -e
+# Unbuffered, so progress and partial tables are visible in the log while the job runs rather
+# than only when the process exits. A long job that prints nothing is indistinguishable from a
+# hung one, and this session wasted several checks on that.
+export PYTHONUNBUFFERED=1
 cd /work3/s225191/geneflow2/code
 P=/work3/s225191/geneflow2/venv/bin/python
 D=/work3/s225191/geneflow2/data

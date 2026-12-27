@@ -191,6 +191,29 @@ def main() -> int:
         print(f"  {line:28s} {count:6d}")
     print(f"scored on {len(test.perturbed)} held-out genes of {score_line}")
 
+    # How many batches actually contribute to each scored effect. Declaring a batch column is not
+    # the same as using it: effect_per_batch skips any batch with no control cells, and the control
+    # population is capped like every other group -- so a column with 90 values and 50 control cells
+    # can end up differencing against a handful of batches, or one, while the log still says "batch
+    # labels available". A channel-versus-batch comparison that moved nothing prompted this.
+    used = [
+        0 if (per := test.effect_per_batch(key)) is None else len(per)
+        for key in test.perturbed
+    ]
+    if used:
+        counts = np.asarray(used)
+        print(
+            f"batches contributing per scored effect: median {int(np.median(counts))}, "
+            f"min {counts.min()}, max {counts.max()}, "
+            f"{int((counts == 0).sum())} with none (pooled difference)"
+        )
+        controls = (test.control_batch or {}).get(score_line)
+        if controls is not None:
+            print(
+                f"  {len(np.unique(controls))} distinct batches among "
+                f"{len(controls)} control cells of {score_line}"
+            )
+
     from geneflow.evaluation.report import run_baselines as score_arms
 
     results: dict[str, dict[str, dict[str, float]]] = {}

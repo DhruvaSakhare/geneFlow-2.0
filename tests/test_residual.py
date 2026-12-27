@@ -159,3 +159,13 @@ def test_fitting_on_nothing_is_refused() -> None:
     )
     with pytest.raises(ValueError, match="nothing to fit"):
         ResidualBaseline(MeanEffectBaseline(), effect_by_key).fit(empty)
+
+
+def test_the_arm_carries_a_name_naming_its_inner_arm() -> None:
+    """PerturbationPredictor requires ``name`` and the scorer reads it.
+
+    Omitting it cost a five-fold run that had already completed its first layer, so this is pinned
+    rather than left to the next person to rediscover.
+    """
+    arm = ResidualBaseline(MeanEffectBaseline(), effect_by_key)
+    assert arm.name == "residual_mean_effect"

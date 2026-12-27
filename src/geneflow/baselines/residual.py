@@ -50,6 +50,11 @@ class ResidualBaseline(PerturbationPredictor):
             of them.
     """
 
+    #: Set from the inner arm at construction, so a results table says "residual_bilinear" rather
+    #: than a class name. PerturbationPredictor requires it and the scorer reads it; omitting it
+    #: cost a five-fold run that had already finished its first layer.
+    name = "residual"
+
     def __init__(
         self,
         inner: PerturbationPredictor,
@@ -59,6 +64,7 @@ class ResidualBaseline(PerturbationPredictor):
     ) -> None:
         self.inner = inner
         self.inner_effect = inner_effect
+        self.name = f"residual_{getattr(inner, 'name', type(inner).__name__)}"
         self.per_line = per_line
         self.seed = seed
         self._global: np.ndarray | None = None

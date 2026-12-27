@@ -160,11 +160,24 @@ def main() -> int:
             if ok
         }
 
+    # Donor identity, which Dhruva's question about H1 opened up. H1 is a human EMBRYONIC stem
+    # line, so it is pluripotent like KOLF2.1J, while the rest are cancer or immortalised somatic
+    # lines. If cell-type similarity is what makes a donor useful, H1 should transfer better than
+    # the somatic pool despite contributing a fraction of the rows. If it does not, that is either
+    # "cell type does not help" or "300 perturbations is too few to tell" -- which is why the row
+    # counts are printed beside every variant and the result is a comparison, not a verdict.
+    pluripotent = {line for line in counts if "H1" in line}
+    somatic = sorted(set(counts) - pluripotent - {score_line})
+
     variants = {
         "scored_only": _restrict_lines(train, {score_line}),
         "balanced": _restrict_lines(train, set(counts), cap_per_line=cap, exempt=score_line),
         "pooled": train,
     }
+    if pluripotent:
+        variants["pluripotent_donor"] = _restrict_lines(train, pluripotent | {score_line})
+    if somatic:
+        variants["somatic_donors"] = _restrict_lines(train, set(somatic) | {score_line})
 
     results: dict[str, dict] = {}
     for name, subset in variants.items():

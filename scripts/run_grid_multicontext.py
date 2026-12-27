@@ -126,6 +126,14 @@ def main() -> int:
     parser.add_argument("--n-cells", type=int, default=100)
     parser.add_argument("--top-k", type=int, default=100)
     parser.add_argument(
+        "--gene-space",
+        default=None,
+        help="a JSON gene list to restrict the axis to. Without it the axis is the intersection "
+        "over the config's datasets -- which for a SINGLE-dataset config is that dataset's whole "
+        "var, so a one-line config is six times WIDER than a seven-context one, not narrower. "
+        "Four jobs were OOM-killed learning that.",
+    )
+    parser.add_argument(
         "--folds",
         type=int,
         default=0,
@@ -157,6 +165,25 @@ def main() -> int:
             policy=GeneSpacePolicy.INTERSECTION,
         ).genes
     )
+    if args.gene_space:
+        requested = read_gene_list(args.gene_space)
+        if not requested:
+            raise SystemExit(f"{args.gene_space} holds no gene list")
+        available = set(gene_space)
+        gene_space = [gene for gene in requested if gene in available]
+        missing = len(requested) - len(gene_space)
+        if not gene_space:
+            raise SystemExit(
+                f"none of {args.gene_space}'s {len(requested)} genes are in the datasets' shared "
+                "axis, so there would be nothing to score on"
+            )
+        logger.info(
+            "gene axis restricted to %d of %s's %d genes (%d not in the shared axis)",
+            len(gene_space),
+            args.gene_space,
+            len(requested),
+            missing,
+        )
     logger.info("gene axis: %d genes across %d datasets", len(gene_space), len(specs))
 
     populations = load_populations(specs, gene_space=gene_space)

@@ -47,6 +47,15 @@ def main() -> int:
     parser.add_argument("--files", type=int, default=None, help="limit files, for validation")
     parser.add_argument("--validate-only", action="store_true")
     parser.add_argument(
+        "--max-control-cells",
+        type=int,
+        default=1_000_000,
+        help=(
+            "ceiling on control cells the READER may hand over, which must exceed the total "
+            "control count or the earliest batches consume it before the per-batch cap applies"
+        ),
+    )
+    parser.add_argument(
         "--max-control-cells-per-batch",
         type=int,
         default=200,
@@ -184,7 +193,13 @@ def main() -> int:
     # more batches than any context has (HEK293T has the most, at 223). Setting it to
     # max_cells_per_group is what made the first fix a no-op -- the loop below was correct and
     # never saw the cells it was meant to keep.
-    reader_cap = max(args.max_cells_per_group, args.max_control_cells_per_batch * 400)
+    # The reader must not bind on controls AT ALL. It applies one cap across the whole control
+    # group, in file order, before this script can distribute per batch -- so any finite multiple
+    # of the per-batch cap gets consumed by the earliest batches and the rest get nothing. At
+    # 200 per batch over 109 batches, a reader cap of 80,000 produced exactly 52 full batches and
+    # 57 empty ones, which is 10,400 controls: the number aimed at, distributed uselessly.
+    # HCT116 has 165,777 non-targeting cells; at the 4,000-gene panel that is about 2.6 GB.
+    reader_cap = max(args.max_cells_per_group, args.max_control_cells)
 
     target_list = read_gene_list(args.targets)
     wanted = set(target_list) if target_list else None

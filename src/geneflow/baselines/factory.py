@@ -1,0 +1,180 @@
+"""Building a predictor from a run config, so the baselines are selected the same way as geneFlow.
+
+``model.kind`` in the config decides what a run trains and evaluates. Everything downstream — the
+splits, the requests, the prediction file, the cell-eval2 command — is identical whichever it is.
+That is the point: a floor measured through a different pipeline is not a floor.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from typing import Any
+
+import numpy as np
+
+from geneflow.baselines.additive import AdditiveEffectBaseline, LinearEffectBaseline
+from geneflow.baselines.bilinear import BilinearPredictor
+from geneflow.baselines.control_mean import ControlMeanBaseline
+from geneflow.baselines.neighbour import GeneSimilarity, NearestPerturbationBaseline
+from geneflow.models.predictor import GeneFlowPredictor, PerturbationPredictor
+
+#: Everything ``model.kind`` accepts.
+MODEL_KINDS = (
+    "geneflow",
+    "control_mean",
+    "additive",
+    "linear",
+    "bilinear",
+    "nearest_neighbour",
+)
+
+#: The baselines alone, for sweeps that run the floor on every fold.
+BASELINE_KINDS = tuple(kind for kind in MODEL_KINDS if kind != "geneflow")
+
+
+def build_baseline(
+    kind: str,
+    cfg: Mapping[str, Any] | None = None,
+    gene_features: Mapping[str, np.ndarray] | None = None,
+    similarity: GeneSimilarity | None = None,
+    seed: int = 0,
+) -> PerturbationPredictor:
+    """Construct one baseline from the ``baseline`` config block.
+
+    Args:
+        kind: One of :data:`BASELINE_KINDS`.
+        cfg: The ``baseline`` block of the run config. Each baseline reads its own sub-block;
+            ``clip_min`` is read from the top of the block, since it follows from the data's
+            units rather than from the model.
+        gene_features: ``{gene: vector}`` for ``"linear"``, and for ``"nearest_neighbour"`` with
+            ``similarity: features``. These come from a conditioning source, which needs its
+            external asset on disk.
+        similarity: A ready :class:`~geneflow.baselines.neighbour.GeneSimilarity`, overriding
+            whatever the config names.
+        seed: Seed, so a baseline's resampling is reproducible across folds like the model's.
+    """
+    if kind not in BASELINE_KINDS:
+        raise ValueError(f"unknown baseline {kind!r}; expected one of {BASELINE_KINDS}")
+    block = dict(cfg or {})
+    clip_min = block.get("clip_min")
+    options = dict(block.get(kind, {}) or {})
+
+    if kind == "control_mean":
+        return ControlMeanBaseline(mode=options.get("mode", "cells"), seed=seed)
+
+    if kind == "additive":
+        return AdditiveEffectBaseline(
+            pool=options.get("pool", "mean"),
+            shrinkage=options.get("shrinkage", 0.0),
+            fallback=options.get("fallback", "global"),
+            clip_min=clip_min,
+            seed=seed,
+        )
+
+    if kind == "linear":
+        if gene_features is None:
+            raise ValueError(
+                "the linear baseline needs gene_features=; build them from a conditioning "
+                f"source such as {options.get('features', 'esmc')!r} and pass them in"
+            )
+        model = LinearEffectBaseline(
+            alpha=options.get("alpha", 1.0),
+            standardise=options.get("standardise", True),
+            fallback=options.get("fallback", "global"),
+            clip_min=clip_min,
+            seed=seed,
+        )
+        model.gene_features = {
+            gene: np.asarray(vector, dtype=np.float64).reshape(-1)
+            for gene, vector in gene_features.items()
+        }
+        return model
+
+    if kind == "bilinear":
+        if gene_features is None:
+            raise ValueError(
+                "the bilinear baseline needs gene_features=; it regresses effects onto the gene "
+                "embedding, so with no embedding there is nothing to regress on"
+            )
+        return BilinearPredictor(
+            gene_features=gene_features,
+            rank=int(options.get("rank", 10)),
+            ridge=float(options.get("ridge", 1.0)),
+            basis=options.get("basis", "pca"),
+            fallback=options.get("fallback", "error"),
+            seed=seed,
+        )
+
+    source = options.get("similarity", "effect")
+    if similarity is None and source == "features":
+        if gene_features is None:
+            raise ValueError(
+                "nearest_neighbour with similarity: features needs gene_features=, or a ready "
+                "GeneSimilarity"
+            )
+        similarity = GeneSimilarity.from_vectors(gene_features)
+    if similarity is None and source == "graph":
+        raise ValueError(
+            "nearest_neighbour with similarity: graph needs a GeneSimilarity built from the "
+            "STRING or CollecTRI graph; load it with geneflow.conditioning.graph and pass "
+            "GeneSimilarity.from_graph(graph)"
+        )
+    return NearestPerturbationBaseline(
+        similarity=similarity if similarity is not None else source,
+        k=options.get("k", 1),
+        weighting=options.get("weighting", "similarity"),
+        exclude_self=options.get("exclude_self", True),
+        min_similarity=options.get("min_similarity"),
+        fallback=options.get("fallback", "global"),
+        clip_min=clip_min,
+        pool=options.get("pool", "mean"),
+        seed=seed,
+    )
+
+
+def build_predictor(
+    cfg: Mapping[str, Any],
+    field: Any | None = None,
+    conditioning: Callable[[str, str], Any] | None = None,
+    encode: Callable[[np.ndarray], Any] | None = None,
+    decode: Callable[[Any], np.ndarray] | None = None,
+    gene_features: Mapping[str, np.ndarray] | None = None,
+    similarity: GeneSimilarity | None = None,
+    seed: int = 0,
+) -> PerturbationPredictor:
+    """Build whichever predictor ``cfg['model']['kind']`` names.
+
+    For ``"geneflow"``, ``field`` and ``conditioning`` are required: the trained velocity field
+    comes from a checkpoint, not from a config. The baselines need nothing but their config block,
+    except where they read a knowledge layer, which is an external asset.
+    """
+    model_cfg = dict(cfg.get("model", {}) or {})
+    kind = model_cfg.get("kind", "geneflow")
+    if kind not in MODEL_KINDS:
+        raise ValueError(f"unknown model.kind {kind!r}; expected one of {MODEL_KINDS}")
+
+    if kind != "geneflow":
+        return build_baseline(
+            kind,
+            cfg.get("baseline", {}),
+            gene_features=gene_features,
+            similarity=similarity,
+            seed=seed,
+        )
+
+    if field is None or conditioning is None:
+        raise ValueError(
+            "model.kind is 'geneflow', so pass the trained velocity field and a conditioning "
+            "callable; load them from a checkpoint first"
+        )
+    from geneflow.models.sampler import FlowSampler
+
+    sampling = dict(model_cfg.get("sampling", {}) or {})
+    sampler = FlowSampler(
+        field,
+        n_steps=sampling.get("n_steps", 50),
+        method=sampling.get("method", "midpoint"),
+    )
+    return GeneFlowPredictor(
+        sampler, conditioning=conditioning, encode=encode, decode=decode, seed=seed
+    )

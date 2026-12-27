@@ -1,0 +1,65 @@
+# Virtual Cell Challenge 2025, H1 embryonic stem cells (docs/hpc.md).
+#
+# Three files, ONE context. This is the trap the survey lists first: the train, validation and
+# test files each contain the same 38,176 non-targeting control cells, so concatenating them
+# gives 114,528 "controls" that are one population counted three times — a mean that looks
+# three times better estimated than it is, and a variance to match.
+#
+# The fix is structural rather than a warning in a comment: the three files are listed under one
+# context, and geneflow.data.loaders reads a context's files against a single barcode ledger, so
+# a cell seen in adata_Training.h5ad is never admitted again from adata_Validation.h5ad.
+# tests/test_loader_h5ad.py pins it.
+#
+# The perturbed cells do NOT overlap — each file carries its own target genes — so listing all
+# three is how the context gets its full set of perturbations.
+data:
+  name: vcc2025
+  root: /work3/s225191/vcc/data/vcc2025
+  format: h5ad
+  cell_line: H1
+  control_label: non-targeting
+  paths:
+    - train/adata_Training.h5ad        # 221,273 x 18,080
+    - validation/adata_Validation.h5ad #  98,927 x 18,080
+    - test/adata_Test.h5ad             # 170,846 x 18,080
+
+  obs_keys:
+    target_gene: target_gene
+    cell_line: null
+    batch: null
+
+  # Symbols in all three; only the training file was surveyed as carrying `gene_id` alongside,
+  # so the Ensembl column is declared but never read while feature_space is symbol.
+  var_keys:
+    index: symbol
+    ensembl_column: gene_id
+    feature_space: symbol
+
+  read:
+    chunk_size: 50000
+    max_cells_per_group: 500
+    max_control_cells: 10000
+    min_cells_per_group: 20
+
+  preprocessing:
+    target_sum: 1.0e4
+    log1p: true
+    zscore_against_ntc: false
+
+  latents:
+    # The shared latent basis: ONE directory for every dataset and both training stages. The
+    # encoder is fitted once, on the first stage's training side, and reloaded afterwards. Fitting
+    # a second PCA for the fine-tuning stage would give it a differently rotated space, and the
+    # pretrained weights loaded into it would describe coordinates that no longer exist — nothing
+    # would crash, the run would just mean nothing. The file inside is named for the latent space
+    # (X_pca.npz, X_vae.pt), so the three spaces never share one.
+    basis: data/latents/basis
+    cache: data/latents/vcc2025
+    key: auto
+
+split:
+  strategy: held_out_perturbation     # one context; there is no second line to hold out
+  val_fraction: 0.1
+  test_fraction: 0.1
+  n_folds: 5
+  seed: 0

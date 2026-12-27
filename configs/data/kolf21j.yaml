@@ -1,0 +1,70 @@
+# KOLF2.1J iPSC Perturbation Cell Atlas.
+#
+# The dataset the flow matching is tested on in the special course, before the thesis data
+# lands. Figures below are from the paper; the code is at
+# github.com/y-doctor/KOLF2.1J_Perturbation_Cell_Atlas and the raw data goes through the
+# corresponding author rather than a public repository, so nothing here downloads anything.
+#
+# One thing to keep straight: KOLF2.1J is a SINGLE iPSC line. Leave-one-cell-line-out does not
+# apply to it — there is no second context to hold out. The split here holds out perturbations
+# within one context, which answers a different question (an unseen knockdown in a familiar
+# context) from the seven-line collection (a familiar knockdown in an unseen context). Both are
+# worth having; they are not interchangeable, and the write-up should not report one as the
+# other.
+data:
+  name: kolf21j
+  root: data/kolf21j
+  path: kolf21j.h5ad
+  single_context: true
+  cell_line: KOLF2.1J
+
+  # As published.
+  scale:
+    n_cells: 2_500_000           # ~2.5M
+    n_genes_targeted: 11739
+    median_umis_per_cell: 5000
+    harvest_day: 6
+    n_batches: 3
+    n_perturbations_min10_degs: 1332
+
+  obs_keys:
+    target_gene: target_gene
+    batch: batch
+    control_flag: is_ntc         # non-targeting control
+  control_label: non-targeting
+
+  preprocessing:
+    target_sum: 1.0e4
+    log1p: true
+    n_highly_variable: 4000
+    min_cells_per_perturbation: 20
+    # The atlas's own batch handling: z-score each cell against the NTCs of its own batch, so a
+    # batch effect hitting controls and perturbed cells alike cancels. Run after normalisation.
+    zscore_against_ntc: true
+    min_controls_per_batch: 10
+
+  # 11,739 genes were targeted; only 1,332 perturbations clear ten DEGs. The rest are mostly
+  # noise to train on and flatter any method that predicts nothing. Selectable rather than
+  # hard-coded, because the threshold is a choice to defend.
+  filter:
+    min_degs: 10
+    deg_counts: null             # path to the per-perturbation DEG counts
+
+  latents:
+    # The shared latent basis: ONE directory for every dataset and both training stages. The
+    # encoder is fitted once, on the first stage's training side, and reloaded afterwards. Fitting
+    # a second PCA for the fine-tuning stage would give it a differently rotated space, and the
+    # pretrained weights loaded into it would describe coordinates that no longer exist — nothing
+    # would crash, the run would just mean nothing. The file inside is named for the latent space
+    # (X_pca.npz, X_vae.pt), so the three spaces never share one.
+    basis: data/latents/basis
+    cache: data/latents/kolf21j
+    key: auto                    # resolved from model.latent_space.kind; see perturb_seq.yaml
+
+split:
+  strategy: held_out_perturbation   # NOT leave_one_line_out: one context only
+  val_fraction: 0.1
+  test_fraction: 0.1
+  n_folds: 5                        # one split of ~1,332 gives a ~133-perturbation test set,
+                                    # which is thin; folds let all of them take a turn
+  seed: 0

@@ -1,0 +1,59 @@
+# GSE264667 CRISPRi: HepG2 and Jurkat, as surveyed on the cluster (docs/hpc.md).
+#
+# Two things here are unlike every other h5ad in the collection and both are handled by config
+# rather than by a branch in the loader:
+#
+#   1. var is indexed by ENSEMBL ID, with the symbol in `gene_name`. Left unresolved, the gene
+#      space shared with any symbol-indexed dataset is empty — which is exactly the failure
+#      geneflow.data.harmonise.build_gene_space refuses rather than trains through.
+#   2. obs and var categoricals are in the pre-0.8 AnnData layout (integer codes plus a
+#      `__categories` group). geneflow.data.loaders reads that layout directly; current anndata
+#      cannot write it, so it is only exercised against hand-built fixtures.
+#
+# The perturbation column is `gene` and the control label is `non-targeting`.
+data:
+  name: gse264667
+  root: /work3/s225191/vcc/data/public
+  format: h5ad
+  control_label: non-targeting
+
+  cell_lines:
+    HepG2:  { path: GSE264667_hepg2_raw_singlecell_01.h5ad }   # 145,473 x 9,624
+    Jurkat: { path: GSE264667_jurkat_raw_singlecell_01.h5ad }  # 262,956 x 8,882
+
+  obs_keys:
+    target_gene: gene
+    cell_line: null
+    batch: null
+
+  var_keys:
+    index: ensembl
+    symbol_column: gene_name
+    feature_space: symbol
+
+  read:
+    chunk_size: 50000
+    max_cells_per_group: 500
+    max_control_cells: 4000
+    min_cells_per_group: 20
+
+  preprocessing:
+    target_sum: 1.0e4
+    log1p: true
+    zscore_against_ntc: false
+
+  latents:
+    # The shared latent basis: ONE directory for every dataset and both training stages. The
+    # encoder is fitted once, on the first stage's training side, and reloaded afterwards. Fitting
+    # a second PCA for the fine-tuning stage would give it a differently rotated space, and the
+    # pretrained weights loaded into it would describe coordinates that no longer exist — nothing
+    # would crash, the run would just mean nothing. The file inside is named for the latent space
+    # (X_pca.npz, X_vae.pt), so the three spaces never share one.
+    basis: data/latents/basis
+    cache: data/latents/gse264667
+    key: auto
+
+split:
+  strategy: leave_one_line_out
+  n_val_lines: 1
+  seed: 0

@@ -2,7 +2,7 @@
 #BSUB -J gf2-units
 #BSUB -q milan
 #BSUB -n 8
-#BSUB -R "rusage[mem=6GB]"
+#BSUB -R "rusage[mem=32GB]"
 #BSUB -R "span[hosts=1]"
 #BSUB -W 2:00
 #BSUB -o logs/units_%J.out

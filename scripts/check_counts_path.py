@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import gc
 from pathlib import Path
 
 import numpy as np
@@ -77,15 +78,20 @@ def main() -> int:
         # The only difference between the two reads is the log1p flag. The target sum, the batch
         # handling and the cell cap are held identical, because the question is what the transform
         # does and nothing else.
+        # The cell cap lives on ReadSpec, not in load_populations' kwargs: passing it as a keyword
+        # reaches load_population, which does not accept it. Set on the spec, which is where every
+        # other caller sets it.
         variants = [
             dataclasses.replace(
-                spec, normalisation=dataclasses.replace(spec.normalisation, log1p=log1p)
+                spec,
+                normalisation=dataclasses.replace(spec.normalisation, log1p=log1p),
+                read=dataclasses.replace(
+                    spec.read, max_cells_per_group=args.max_cells_per_group
+                ),
             )
             for spec in specs
         ]
-        data = load_populations(variants, max_cells_per_group=args.max_cells_per_group)[
-            args.dataset
-        ]
+        data = load_populations(variants)[args.dataset]
         keys = sorted(data.experiment_keys(), key=str)[: args.limit]
         per_key: dict[str, float] = {}
         for key in keys:
@@ -96,6 +102,8 @@ def main() -> int:
                 continue
             per_key[str(key)] = float(np.abs(effect).mean())
         sizes[normalisation] = per_key
+        del data
+        gc.collect()
         if per_key:
             values = list(per_key.values())
             logger.info(

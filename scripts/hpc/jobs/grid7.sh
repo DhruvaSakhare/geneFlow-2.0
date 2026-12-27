@@ -27,4 +27,4 @@ $P scripts/run_grid_multicontext.py configs/data/seven_context.yaml \
   --layers string=$V/derived/string64.npz depmap=$V/derived/depmap64.npz \
            esmc=$D/esmc64.npz go=$D/go64.npz \
            string+go=$D/comb_string_go.npz all-four=$D/comb_all.npz \
-  --out /work3/s225191/geneflow2/runs/grid7_string.json
+  --out /work3/s225191/geneflow2/runs/grid7_perline.json

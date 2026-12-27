@@ -39,7 +39,7 @@ import yaml
 
 from geneflow.data.gene_lists import read_gene_list
 from geneflow.data.loaders import load_populations
-from geneflow.data.preprocessing import select_genes, select_genes_by_detectability
+from geneflow.data.preprocessing import select_genes_by_detectability
 from geneflow.data.registry import specs_from_config
 from geneflow.evaluation.report import run_baselines, split_for_perturbations
 from geneflow.models.predictor import PopulationData
@@ -125,13 +125,44 @@ def main() -> int:
     control_batch = (train_full.control_batch or {}).get(line)
     axis = list(data.feature_names)
 
-    # The current path's matrix: controls AND perturbed stacked, which is the leak described above.
-    mixture = np.vstack(
-        [control, *[train_full.perturbed[key] for key in train_full.experiments]]
-    )
+    # The current path stacks controls AND perturbed into one matrix, which is the leak described
+    # above -- but materialising it here killed a 256 GB job: 564,301 KOLF2.1J cells at 37,567
+    # genes is 84 GiB for one copy, and np.vstack needs the sources and the destination at once.
+    # The variance is accumulated in a streaming pass instead, which is numerically the same
+    # quantity and never holds more than one population's block.
+    def _mixture_variance() -> np.ndarray:
+        """Per-gene variance over controls and perturbed cells, without stacking them.
+
+        Welford's algorithm rather than sum-of-squares: the latter subtracts two large nearly
+        equal numbers and loses precision exactly where expression is high, which is where the
+        selection decides things.
+        """
+        count = 0
+        mean = np.zeros(len(axis), dtype=np.float64)
+        m2 = np.zeros(len(axis), dtype=np.float64)
+        blocks = [control, *(train_full.perturbed[key] for key in train_full.experiments)]
+        for block in blocks:
+            if block.shape[0] == 0:
+                continue
+            block = np.asarray(block, dtype=np.float64)
+            n = block.shape[0]
+            block_mean = block.mean(axis=0)
+            delta = block_mean - mean
+            total = count + n
+            mean = mean + delta * (n / total)
+            m2 = m2 + block.var(axis=0) * n + (delta**2) * (count * n / total)
+            count = total
+        if count < 2:
+            raise SystemExit("fewer than two training cells, so no variance can be computed")
+        return m2 / (count - 1)
+
+    variance = _mixture_variance()
+    variable_panel = [
+        str(axis[i]) for i in sorted(np.argsort(variance)[::-1][: args.panel_size])
+    ]
 
     panels: dict[str, list[str]] = {
-        "variable": select_genes(mixture, n_top=args.panel_size, gene_names=axis),
+        "variable": variable_panel,
         "detectable": select_genes_by_detectability(
             control,
             n_top=args.panel_size,

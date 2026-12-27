@@ -179,7 +179,17 @@ def main() -> int:
             train,
             test,
             score_line,
-            cfg={"bilinear": {"fallback": "bias"}, "linear": {"fallback": "global"}},
+            cfg={
+                "bilinear": {"fallback": "bias"},
+                "linear": {"fallback": "global"},
+                # per_line is ESSENTIAL here and was wrong without it. Fitted across seven
+                # contexts, a global mean effect averages KOLF2.1J's responses together with six
+                # other lines', so it becomes a worse predictor of KOLF2.1J specifically -- and the
+                # informed arms appear to pull ahead of a floor that merely got worse. The
+                # per-line variant uses the scored line's own mean, which is the comparison the
+                # five-context grid actually made.
+                "mean_effect": {"per_line": True},
+            },
             gene_features=features,
             kinds=tuple(args.kinds),
             target_genes=sorted(key.target_gene for key in test.perturbed),

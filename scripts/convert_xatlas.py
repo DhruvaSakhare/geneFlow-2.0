@@ -25,11 +25,11 @@ data, would put every count in the wrong gene and nothing downstream would notic
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 
 import numpy as np
 
+from geneflow.data.gene_lists import read_gene_list
 from geneflow.utils.logging import configure_logging, get_logger
 
 logger = get_logger("convert_xatlas")
@@ -46,6 +46,16 @@ def main() -> int:
     parser.add_argument("--max-cells-per-group", type=int, default=DEFAULT_CAP)
     parser.add_argument("--files", type=int, default=None, help="limit files, for validation")
     parser.add_argument("--validate-only", action="store_true")
+    parser.add_argument(
+        "--targets",
+        default=None,
+        help="JSON list of gene symbols to keep; omit to keep every perturbation",
+    )
+    parser.add_argument(
+        "--panel",
+        default=None,
+        help="JSON list of the panel's gene symbols; needed to project the size of the write",
+    )
     parser.add_argument("--pseudobulk", default=None, help="pb_xatlas_*.npz, to check against")
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
@@ -98,7 +108,7 @@ def main() -> int:
         print(f"distinct `sample` values in these files: {len(samples)} e.g. {sorted(samples)[:3]}")
 
     # ---------------------------------------------------------------- the expansion check
-    genes = [str(g) for g in json.loads(Path(args.panel).read_text())] if args.panel else None
+    genes = read_gene_list(args.panel)
     from geneflow.data.xatlas import load_gene_metadata
 
     metadata = load_gene_metadata(root / "metadata" / "gene_metadata.parquet")
@@ -136,6 +146,118 @@ def main() -> int:
             )
             print("Against the 118 GB of raw parquet, and before compression.")
         print("\nvalidation only; nothing written. Review the above before converting all files.")
+        return 0
+
+    # ------------------------------------------------------------------ the conversion
+    if not args.out:
+        raise SystemExit("--out is required unless --validate-only")
+    if not genes:
+        raise SystemExit(
+            "--panel is required to convert: converting at full gene width is a 3.5 GB dense "
+            "block per file, and the panel is what makes the write 19 GB rather than 113 GB"
+        )
+    if not control_labels:
+        raise SystemExit(
+            "refusing to convert: no control label was found in the files read. Every effect "
+            "would be differenced against nothing, and the result would look like a dataset."
+        )
+
+    # The genes worth keeping are the ones another context also measures. X-Atlas perturbs 17,699
+    # targets, but a target no other context touches cannot contribute to a cross-line comparison,
+    # and keeping them all would cost 94 GB of cells no arm can use.
+    # Through the shared reader: these files are keyed objects, and `set(json.loads(...))` on
+    # one yields its three dictionary keys instead of 303 gene symbols, with no error.
+    target_list = read_gene_list(args.targets)
+    wanted = set(target_list) if target_list else None
+    control_label = max(control_labels, key=lambda k: control_labels[k])
+    logger.info(
+        "control label: %r; keeping %s targets",
+        control_label,
+        len(wanted) if wanted else "all",
+    )
+
+    from geneflow.data.registry import DatasetSpec, ObsKeys, ReadSpec, SplitPolicy, VarKeys
+    from geneflow.data.xatlas import read_xatlas
+
+    spec = DatasetSpec(
+        name=f"xatlas_{args.context.lower()}",
+        root=root,
+        paths={args.context: chosen[0].relative_to(root)},
+        format="xatlas_parquet",
+        control_label=control_label,
+        # `sample` is the batch, and declaring it is the whole reason the matched-control work
+        # survives these two new contexts: four of the existing datasets carried a batch column
+        # and never declared it, which folded batch offsets into the effects.
+        obs_keys=ObsKeys(target_gene="gene_target", cell_line="cell_line", batch="sample"),
+        var_keys=VarKeys(index="symbol", gene_metadata=root / "metadata" / "gene_metadata.parquet"),
+        read=ReadSpec(max_cells_per_group=args.max_cells_per_group),
+        # One context per file set, so the default leave_one_line_out would leave nothing to
+        # train on and DatasetSpec rejects it outright. The split is irrelevant to conversion --
+        # nothing here is trained -- but the spec has to be valid to be constructed.
+        split=SplitPolicy(strategy="held_out_perturbation"),
+    )
+
+    kept_obs: list = []
+    kept_x: list = []
+    seen: dict[str, int] = {}
+    for obs, matrix in read_xatlas(
+        chosen,
+        spec,
+        genes=genes,
+        max_cells_per_group=args.max_cells_per_group,
+        gene_metadata=metadata,
+        obs_columns=["gene_target", "sample", "cell_barcode"],
+    ):
+        if wanted is not None:
+            mask = obs["gene_target"].isin(wanted | {control_label}).to_numpy()
+            obs, matrix = obs.loc[mask], matrix[mask]
+        if not len(obs):
+            continue
+        # The cap has to hold across files, not within one: each file is one batch, so a
+        # per-file cap would silently keep `cap` cells from every batch instead of `cap` in all.
+        keep = np.ones(len(obs), dtype=bool)
+        for row, target in enumerate(obs["gene_target"].to_numpy()):
+            used = seen.get(target, 0)
+            if used >= args.max_cells_per_group:
+                keep[row] = False
+            else:
+                seen[target] = used + 1
+        obs, matrix = obs.loc[keep], matrix[keep]
+        if len(obs):
+            kept_obs.append(obs)
+            kept_x.append(matrix.astype(np.float32))
+
+    if not kept_obs:
+        raise SystemExit("refusing to write: the conversion kept no cells")
+
+    import anndata as ad
+    import pandas as pd
+
+    obs = pd.concat(kept_obs, ignore_index=True)
+    # X-Atlas carries no cell-line column -- the line is implicit in which files you read -- so
+    # it is written in explicitly. A converted file that cannot say which line it is would have
+    # to be understood from its filename, and the loader reads columns, not filenames.
+    obs["cell_line"] = args.context
+    adata = ad.AnnData(
+        X=np.concatenate(kept_x),
+        obs=obs,
+        var=pd.DataFrame(index=pd.Index(genes, name="symbol")),
+    )
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    adata.write_h5ad(out_path, compression="gzip")
+    n_control = int((adata.obs["gene_target"] == control_label).sum())
+    logger.info(
+        "wrote %s: %d cells, %d perturbations, %d control cells, %d batches, %d genes",
+        out_path,
+        adata.n_obs,
+        adata.obs["gene_target"].nunique() - 1,
+        n_control,
+        adata.obs["sample"].nunique(),
+        adata.n_vars,
+    )
+    if n_control == 0:
+        raise SystemExit("wrote a dataset with no control cells, which cannot yield any effect")
     return 0
 
 

@@ -92,7 +92,7 @@ def main() -> int:
             for spec in specs
         ]
         data = load_populations(variants)[args.dataset]
-        keys = sorted(data.experiment_keys(), key=str)[: args.limit]
+        keys = sorted(data.experiments, key=str)[: args.limit]
         per_key: dict[str, float] = {}
         for key in keys:
             try:

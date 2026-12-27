@@ -58,7 +58,7 @@ CITATIONS: dict[str, dict[str, str]] = {
 
 def describe(name: str, data: object, contexts: list[str], control: str) -> dict[str, str]:
     """The measured description of one dataset, as manifest sections."""
-    keys = list(data.experiment_keys())  # type: ignore[attr-defined]
+    keys = list(data.experiments)  # type: ignore[attr-defined]
     lines_seen = sorted({getattr(key, "cell_line", "?") for key in keys})
     genes = sorted({getattr(key, "target_gene", "?") for key in keys})
 
@@ -138,7 +138,7 @@ def main() -> int:
                 "dataset": spec.name,
                 "doi": citation.get("doi", ""),
                 "cell_lines": sorted(
-                    {getattr(k, "cell_line", "?") for k in data.experiment_keys()}
+                    {getattr(k, "cell_line", "?") for k in data.experiments}
                 ),
                 "notes": (
                     "Structured experiment metadata written by this project, NOT the paper's own "

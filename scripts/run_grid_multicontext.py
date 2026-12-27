@@ -74,15 +74,38 @@ def _split(
     if not train_perturbed:
         raise SystemExit("holding those genes out of every line leaves nothing to train on")
 
+    # The batch labels MUST come through. Without them PopulationData.mean_effect falls back to a
+    # pooled difference, silently -- the loader still logs "effects will be computed within batch",
+    # because at load time they were there, and this function dropped them one step later. Every
+    # grid number produced before this was fixed was a pooled difference, and the diagnostic that
+    # caught it reported "236 with none" where it should have reported 3 or 90.
     train = PopulationData(
         control=dict(data.control),
         perturbed=train_perturbed,
         feature_names=data.feature_names,
+        control_batch=dict(data.control_batch) if data.control_batch else None,
+        perturbed_batch=(
+            {key: data.perturbed_batch[key] for key in train_perturbed
+             if key in data.perturbed_batch}
+            if data.perturbed_batch
+            else None
+        ),
     )
     test = PopulationData(
         control={score_line: data.control[score_line]},
         perturbed=test_perturbed,
         feature_names=data.feature_names,
+        control_batch=(
+            {score_line: data.control_batch[score_line]}
+            if data.control_batch and score_line in data.control_batch
+            else None
+        ),
+        perturbed_batch=(
+            {key: data.perturbed_batch[key] for key in test_perturbed
+             if key in data.perturbed_batch}
+            if data.perturbed_batch
+            else None
+        ),
     )
     return train, test
 

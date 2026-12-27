@@ -160,6 +160,19 @@ def main() -> int:
     logger.info(
         "controls in %d of %d batches", len(control_by_batch), len(np.unique(group_batch))
     )
+    if not control_by_batch:
+        # Fail on the actual cause. Without this the run died further down complaining that no
+        # target had a batch carrying both its cells and controls, which reads as a batching
+        # problem when it is really a label that matches nothing -- two jobs were spent on that.
+        nearest = sorted(
+            {t for t in group_target if t.lower().startswith(args.control_label[:3].lower())}
+        )
+        raise SystemExit(
+            f"no cell has target {args.control_label!r}, so there are no controls to difference "
+            f"against. This file's {args.target_col} holds {len(set(group_target))} values"
+            + (f"; ones with a similar prefix: {nearest[:6]}" if nearest else "")
+            + ". Read the control label out of the file rather than assuming it."
+        )
 
     effects: dict[str, np.ndarray] = {}
     cells_behind: dict[str, int] = {}

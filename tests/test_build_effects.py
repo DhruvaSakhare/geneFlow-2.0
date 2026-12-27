@@ -202,3 +202,36 @@ def test_categorical_and_plain_obs_columns_read_the_same(tmp_path: Path, column:
         g.create_dataset("codes", data=np.asarray([0, 1, 0, 2], dtype=np.int32))
     with h5py.File(categorical) as f:
         assert list(_categorical(f["obs"], column)) == values
+
+
+def test_a_control_label_matching_nothing_fails_on_that_rather_than_on_batching(
+    tmp_path: Path,
+) -> None:
+    """The real failure was a wrong label; the message blamed batches and cost two jobs."""
+    genes = ["G0", "G1"]
+    h5 = tmp_path / "f.h5ad"
+    _write_h5ad(
+        h5,
+        np.ones((4, 2), np.float32),
+        ["AAA", "AAA", "NTC", "NTC"],
+        ["ch0"] * 4,
+        genes,
+    )
+    panel_path = tmp_path / "p.json"
+    panel_path.write_text(json.dumps(genes))
+
+    result = _run(
+        h5, panel_path, tmp_path / "o.npz",
+        "--batch-col", "channel", "--control-label", "non-targeting",
+    )
+    assert result.returncode != 0
+    combined = result.stdout + result.stderr
+    assert "no cell has target 'non-targeting'" in combined
+    assert "Read the control label out of the file" in combined
+
+    # And the right label works on the same file, so the message is not hiding a real problem.
+    ok = _run(
+        h5, panel_path, tmp_path / "o2.npz",
+        "--batch-col", "channel", "--control-label", "NTC",
+    )
+    assert ok.returncode == 0, ok.stderr[-1500:]

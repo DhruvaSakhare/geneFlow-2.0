@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -42,6 +43,14 @@ from geneflow.data.registry import specs_from_config
 from geneflow.evaluation.report import score_context
 from geneflow.models.predictor import resample
 from geneflow.utils.logging import configure_logging, get_logger
+
+# Importing a sibling script only works when the repository root is on sys.path, which is true when
+# this is run from the root and false when a scheduler launches it any other way. Two cluster jobs
+# died on "No module named 'scripts'" after loading their data, so the root is put on the path here
+# rather than left to the launch command to remember.
+_ROOT = Path(__file__).resolve().parent.parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
 
 logger = get_logger("oracle_scale")
 

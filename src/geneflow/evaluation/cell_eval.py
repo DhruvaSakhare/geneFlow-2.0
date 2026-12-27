@@ -313,3 +313,137 @@ def write_predictions(
     adata.uns["geneflow_input_type"] = input_type
     adata.write_h5ad(destination, compression="gzip")
     return destination
+
+
+def score_with_cell_eval(
+    predicted: np.ndarray,
+    predicted_labels: Sequence[str],
+    real: np.ndarray,
+    real_labels: Sequence[str],
+    gene_names: Sequence[str],
+    *,
+    preset: str = DEFAULT_PRESET,
+    pert_col: str = DEFAULT_PERT_COL,
+    control: str = DEFAULT_CONTROL,
+    input_type: str = DEFAULT_INPUT_TYPE,
+    counts_mode: str = "round",
+    seed: int = 0,
+) -> dict[str, float]:
+    """Score a prediction with cell-eval2 itself, rather than with our implementation of it.
+
+    Every contract below was established by running 0.23.0 against small synthetic cases, because
+    each fails in a way that returns a number rather than an error, or an error that names the
+    wrong cause:
+
+    * **Fractional values are refused under ``input_type="counts"``.** Our arms add a continuous
+      predicted shift to real control counts, which is fractional, so ``counts_mode`` must round or
+      resample. Tested: integer counts accepted, rounded shift accepted, continuous shift refused
+      with "declared input_type='counts' but values are fractional".
+    * **``pert_col`` must be passed.** cell-eval2 defaults to ``"target"`` and ours is
+      ``"target_gene"``; unpassed, it finds no perturbations rather than erroring informatively.
+    * **The perturbation labels must themselves name genes in ``var``.** Otherwise it raises
+      "no target resolves to a gene in the reference feature index", which reads as a symbol
+      mismatch when it can equally mean the panel does not contain the perturbed gene at all.
+    * **Both sides share one ``var`` order**, compared with ``np.array_equal``; a reordering raises
+      rather than being realigned, so one ``gene_names`` is used for both.
+
+    Args:
+        predicted: Predicted expression, ``(n_cells, n_genes)``.
+        predicted_labels: Perturbation label per predicted cell.
+        real: Observed expression, ``(n_cells, n_genes)``; need not match ``predicted`` in rows.
+        real_labels: Perturbation label per observed cell.
+        gene_names: Column names, used for both sides.
+        preset: Metric profile; ``vcc2026`` is the competition's.
+        pert_col: Name for the perturbation column in ``obs``.
+        control: The control label, which must appear in both label sets.
+        input_type: ``counts`` or ``lognorm``; the competition pins ``counts``.
+        counts_mode: Passed to :func:`prepare_counts`.
+        seed: For ``counts_mode="sample"``.
+
+    Returns:
+        ``{metric: value}`` as cell-eval2 reports it, plus ``n_perturbations_scored``.
+
+    Raises:
+        RuntimeError: If cell-eval2 is not installed, naming the right distribution -- `cell-eval`
+            and `cell-eval2` are different packages and the former silently offers a different
+            profile under a similar name.
+    """
+    try:
+        import anndata as ad
+        import pandas as pd
+        from cell_eval2 import EvalConfig, competition, compute_metrics
+    except ImportError as exc:  # pragma: no cover - environment dependent
+        raise RuntimeError(
+            "cell-eval2 is not installed. Install `cell-eval2`, NOT `cell-eval`: they are "
+            "different distributions, and `cell-eval` has no vcc2026 profile but does have a "
+            "`vcc` profile of three metrics, which is easy to report as the competition's."
+        ) from exc
+
+    if preset not in competition.PROFILES:
+        raise ValueError(
+            f"unknown preset {preset!r}; cell-eval2 offers {sorted(competition.PROFILES)}"
+        )
+
+    genes = [str(name) for name in gene_names]
+    targets = {label for label in predicted_labels if label != control}
+    unknown = sorted(targets - set(genes))
+    if unknown:
+        raise ValueError(
+            f"{len(unknown)} perturbation labels are not genes in the panel, e.g. {unknown[:5]}. "
+            "cell-eval2 resolves every target against var and fails on the whole run, so this is "
+            "checked here where the cause is still visible."
+        )
+
+    prepared = prepare_counts(predicted, counts_mode, np.random.default_rng(seed))
+    check_fractional(prepared, input_type)
+
+    def frame(matrix: np.ndarray, labels: Sequence[str]) -> ad.AnnData:
+        return ad.AnnData(
+            X=np.asarray(matrix, dtype=np.float32),
+            obs=pd.DataFrame(
+                {pert_col: list(labels)}, index=[str(i) for i in range(len(labels))]
+            ),
+            # One index object for both sides: the comparison is array_equal, not set equality.
+            var=pd.DataFrame(index=pd.Index(genes, dtype=str)),
+        )
+
+    config = EvalConfig(
+        metrics=list(competition.PROFILES[preset]),
+        pert_col=pert_col,
+        control=control,
+    )
+    result = compute_metrics(
+        frame(prepared, predicted_labels),
+        frame(real, real_labels),
+        config=config,
+    )
+
+    scores = _flatten_cell_eval_result(result)
+    scores["n_perturbations_scored"] = float(len(targets))
+    return scores
+
+
+def _flatten_cell_eval_result(result: object) -> dict[str, float]:
+    """Reduce whatever cell-eval2 returns to ``{metric: value}``.
+
+    Its return shape is a per-perturbation table, and the reported figure is the mean across
+    perturbations. Averaging is done here, explicitly, rather than relying on a summary field
+    whose definition could differ between versions.
+    """
+    import pandas as pd
+
+    frame = result
+    if isinstance(result, tuple):  # (metrics, de_results) in some versions
+        frame = result[0]
+    if not isinstance(frame, pd.DataFrame):
+        if hasattr(frame, "to_pandas"):  # a polars frame
+            frame = frame.to_pandas()
+        else:
+            raise TypeError(f"cell-eval2 returned {type(frame)!r}, which has no table to average")
+
+    scores: dict[str, float] = {}
+    for column in frame.columns:
+        values = pd.to_numeric(frame[column], errors="coerce")
+        if values.notna().any():
+            scores[str(column)] = float(values.mean())
+    return scores

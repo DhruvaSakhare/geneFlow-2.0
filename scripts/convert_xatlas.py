@@ -47,6 +47,17 @@ def main() -> int:
     parser.add_argument("--files", type=int, default=None, help="limit files, for validation")
     parser.add_argument("--validate-only", action="store_true")
     parser.add_argument(
+        "--max-control-cells",
+        type=int,
+        default=20000,
+        help=(
+            "cap for the control group alone. Controls must NOT share the per-perturbation cap: "
+            "they are the reference every effect is measured against, and each file is one batch, "
+            "so a shared cap of 200 left 200 controls spread over 223 batches -- about one per "
+            "batch, which makes a within-batch effect impossible to compute"
+        ),
+    )
+    parser.add_argument(
         "--targets",
         default=None,
         help="JSON list of gene symbols to keep; omit to keep every perturbation",
@@ -190,7 +201,11 @@ def main() -> int:
         # and never declared it, which folded batch offsets into the effects.
         obs_keys=ObsKeys(target_gene="gene_target", cell_line="cell_line", batch="sample"),
         var_keys=VarKeys(index="symbol", gene_metadata=root / "metadata" / "gene_metadata.parquet"),
-        read=ReadSpec(max_cells_per_group=args.max_cells_per_group),
+        # The READER's cap must be the larger of the two, because it trims every group before
+        # this script's own per-group cap is applied. Set to max_cells_per_group it silently
+        # capped controls at 200 as well, which is what made the first conversion useless -- the
+        # fix to the loop below had no effect at all until this line changed too.
+        read=ReadSpec(max_cells_per_group=max(args.max_cells_per_group, args.max_control_cells)),
         # One context per file set, so the default leave_one_line_out would leave nothing to
         # train on and DatasetSpec rejects it outright. The split is irrelevant to conversion --
         # nothing here is trained -- but the spec has to be valid to be constructed.
@@ -204,7 +219,9 @@ def main() -> int:
         chosen,
         spec,
         genes=genes,
-        max_cells_per_group=args.max_cells_per_group,
+        # Likewise: the per-group caps are applied below, where the control group can be told
+        # apart from a perturbation. Capping here would apply one number to both.
+        max_cells_per_group=max(args.max_cells_per_group, args.max_control_cells),
         gene_metadata=metadata,
         obs_columns=["gene_target", "sample", "cell_barcode"],
     ):
@@ -217,8 +234,11 @@ def main() -> int:
         # per-file cap would silently keep `cap` cells from every batch instead of `cap` in all.
         keep = np.ones(len(obs), dtype=bool)
         for row, target in enumerate(obs["gene_target"].to_numpy()):
+            # The control group gets its own, far larger cap. Sharing the perturbation cap is what
+            # produced 200 controls across 223 batches on the first run.
+            cap = args.max_control_cells if target == control_label else args.max_cells_per_group
             used = seen.get(target, 0)
-            if used >= args.max_cells_per_group:
+            if used >= cap:
                 keep[row] = False
             else:
                 seen[target] = used + 1
@@ -258,6 +278,24 @@ def main() -> int:
     )
     if n_control == 0:
         raise SystemExit("wrote a dataset with no control cells, which cannot yield any effect")
+
+    # Per-batch control coverage, printed because the count alone hides the failure: 200 controls
+    # reads as "some controls" while meaning "no batch has enough to difference against".
+    control_rows = adata.obs[adata.obs["gene_target"] == control_label]
+    per_batch = control_rows["sample"].value_counts()
+    batches = adata.obs["sample"].nunique()
+    covered = int((per_batch >= 10).sum())
+    print(
+        f"control coverage: {len(per_batch)} of {batches} batches carry any control cell, "
+        f"{covered} carry at least 10; median {int(per_batch.median()) if len(per_batch) else 0} "
+        "per covered batch"
+    )
+    if covered < batches // 2:
+        print(
+            "WARNING: fewer than half the batches carry 10 control cells, so most perturbations "
+            "cannot have a within-batch effect computed and will fall back to pooled controls -- "
+            "which is the confound this dataset was converted to avoid."
+        )
     return 0
 
 

@@ -1578,7 +1578,13 @@ def _restrict_to_panel(
     feature_names: Sequence[str],
     panel: Sequence[str],
 ) -> PopulationData:
-    """Narrow every matrix of a population to the chosen panel, columns in panel order."""
+    """Narrow every matrix of a population to the chosen panel, columns in panel order.
+
+    The batch labels come through unchanged. They index CELLS, and narrowing the gene axis touches
+    no cell, so carrying them is correct by construction -- and dropping them silently converted
+    every downstream effect into a pooled difference while the loader's log still said "within
+    batch". That is what happened: the grid passes a gene panel, so every run went through here.
+    """
     return PopulationData(
         control={
             line: align_genes(matrix, feature_names, panel)
@@ -1589,6 +1595,8 @@ def _restrict_to_panel(
             for key, matrix in population.perturbed.items()
         },
         feature_names=list(panel),
+        control_batch=population.control_batch,
+        perturbed_batch=population.perturbed_batch,
     )
 
 
@@ -1723,6 +1731,18 @@ def _encode_population(
             if matrix.shape[0]
         },
         feature_names=names,
+        # One latent row per cell, in the same order, so the cell-indexed batch labels still line
+        # up. Populations with no cells are dropped above, so their labels are dropped too.
+        control_batch=population.control_batch,
+        perturbed_batch=(
+            {
+                key: labels
+                for key, labels in population.perturbed_batch.items()
+                if key in population.perturbed and population.perturbed[key].shape[0]
+            }
+            if population.perturbed_batch
+            else None
+        ),
     )
 
 

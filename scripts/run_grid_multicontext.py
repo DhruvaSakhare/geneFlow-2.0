@@ -79,6 +79,13 @@ def _split(
     # because at load time they were there, and this function dropped them one step later. Every
     # grid number produced before this was fixed was a pooled difference, and the diagnostic that
     # caught it reported "236 with none" where it should have reported 3 or 90.
+    if data.control_batch and score_line not in data.control_batch:
+        raise SystemExit(
+            f"{score_line!r} has control cells but no control batch labels, while other contexts "
+            f"have them ({sorted(data.control_batch)[:3]}). That is a key mismatch between "
+            "control and control_batch, not a configuration choice: scoring would fall back to a "
+            "pooled difference without saying so."
+        )
     train = PopulationData(
         control=dict(data.control),
         perturbed=train_perturbed,
@@ -96,9 +103,7 @@ def _split(
         perturbed=test_perturbed,
         feature_names=data.feature_names,
         control_batch=(
-            {score_line: data.control_batch[score_line]}
-            if data.control_batch and score_line in data.control_batch
-            else None
+            {score_line: data.control_batch[score_line]} if data.control_batch else None
         ),
         perturbed_batch=(
             {key: data.perturbed_batch[key] for key in test_perturbed

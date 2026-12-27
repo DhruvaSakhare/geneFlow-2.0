@@ -68,3 +68,50 @@ def test_a_pooled_difference_differs_from_the_within_batch_one() -> None:
         "the fixture must make the two differ, or the test cannot detect the bug"
     )
     np.testing.assert_allclose(within, [1.0, 1.0, 1.0], atol=1e-5)
+
+
+def test_restricting_to_a_panel_keeps_the_batch_labels() -> None:
+    """The actual culprit: the grid always passes a gene panel, so every run went through here.
+
+    Batch labels index cells. Narrowing the gene axis touches no cell, so they must survive.
+    """
+    from geneflow.data.loaders import _restrict_to_panel
+
+    data = _data()
+    narrowed = _restrict_to_panel(data, data.feature_names, ["G1", "G3"])
+    assert narrowed.control_batch, "the panel restriction dropped the control batch labels"
+    assert narrowed.perturbed_batch, "the panel restriction dropped the perturbed batch labels"
+    for key in narrowed.perturbed:
+        per_batch = narrowed.effect_per_batch(key)
+        assert per_batch is not None
+        assert per_batch.shape == (2, 2), "two batches, two panel genes"
+
+
+def test_the_whole_chain_from_panel_to_split_keeps_them() -> None:
+    """Each step passed on its own while the chain still pooled, so the chain is pinned too."""
+    from geneflow.data.loaders import _restrict_to_panel
+
+    data = _data()
+    narrowed = _restrict_to_panel(data, data.feature_names, ["G0", "G1", "G2"])
+    train, test = _split(narrowed, "ctx:L1", {"HELD"})
+    for name, side in (("train", train), ("test", test)):
+        for key in side.perturbed:
+            assert side.effect_per_batch(key) is not None, (
+                f"{name} fell back to a pooled difference for {key}"
+            )
+
+
+def test_a_control_batch_missing_the_scored_line_is_refused() -> None:
+    """Silently setting None here is what let the previous fix look like it worked."""
+    import pytest
+
+    data = _data()
+    mismatched = PopulationData(
+        control=data.control,
+        perturbed=data.perturbed,
+        feature_names=data.feature_names,
+        control_batch={"ctx:OTHER": np.array(["b0"] * 8)},
+        perturbed_batch=data.perturbed_batch,
+    )
+    with pytest.raises(SystemExit, match="key mismatch"):
+        _split(mismatched, "ctx:L1", {"HELD"})

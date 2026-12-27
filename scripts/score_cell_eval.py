@@ -70,7 +70,12 @@ def main() -> int:
             # The profile pins counts, so the data must be read as counts. This is a change of
             # units rather than a flag, which is why scripts/check_counts_path.py has to pass
             # before any number from here is reported.
-            normalisation=dataclasses.replace(spec.normalisation, log1p=False),
+            # BOTH off. Turning off log1p alone leaves library-size scaling in place, which
+            # divides by a per-cell total and makes integer counts fractional -- cell-eval2 then
+            # refuses the real side of the comparison, not the prediction.
+            normalisation=dataclasses.replace(
+                spec.normalisation, log1p=False, target_sum=None
+            ),
         )
         for spec in specs
     ]

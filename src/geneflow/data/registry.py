@@ -155,7 +155,9 @@ class NormalisationSpec:
     """Per-dataset expression normalisation.
 
     Attributes:
-        target_sum: Library size each cell is normalised to.
+        target_sum: Library size each cell is normalised to, or ``None`` for none at all --
+            needed by the cell-eval2 counts path, where any scaling makes integer counts
+            fractional and the scorer refuses them.
         log1p: Whether ``log(1 + x)`` follows.
         zscore_against_ntc: Whether each cell is z-scored against the non-targeting controls of
             its own batch. KOLF2.1J does this; the seven-line collection does not.

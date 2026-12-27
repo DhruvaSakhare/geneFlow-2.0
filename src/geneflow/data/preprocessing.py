@@ -20,20 +20,28 @@ if TYPE_CHECKING:  # pragma: no cover
 
 def normalise_counts(
     counts: np.ndarray,
-    target_sum: float = 1e4,
+    target_sum: float | None = 1e4,
     log1p: bool = True,
 ) -> np.ndarray:
     """Library-size normalise counts, optionally log1p-transforming them.
 
     Args:
         counts: Raw counts, shape ``(n_cells, n_genes)``.
-        target_sum: Counts per cell after normalisation.
+        target_sum: Counts per cell after normalisation, or ``None`` to leave the counts alone.
+            ``None`` exists for cell-eval2's ``vcc2026`` profile, which pins
+            ``input_type="counts"`` and rejects fractional values: library-size scaling divides by
+            a per-cell total, so it makes integer counts fractional even with ``log1p`` off. Before
+            this, turning off ``log1p`` looked like it produced counts and did not, and the scorer
+            rejected the REAL side of the comparison rather than the prediction -- which reads as a
+            problem with the model's output when it is a problem with the data's units.
         log1p: Whether to apply ``log(1 + x)`` afterwards.
 
     Returns:
         The normalised matrix, same shape, dtype float32.
     """
     counts = np.asarray(counts, dtype=np.float32)
+    if target_sum is None:
+        return np.log1p(counts) if log1p else counts
     totals = counts.sum(axis=1, keepdims=True)
     totals[totals == 0] = 1.0
     out = counts * (target_sum / totals)

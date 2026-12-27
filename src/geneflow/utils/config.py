@@ -56,3 +56,37 @@ def load_config(path: str | Path) -> Config:
     for include in raw.pop("defaults", []) or []:
         merged = deep_merge(merged, load_config(path.parent / include))
     return Config(deep_merge(merged, raw))
+
+
+LATENT_KEYS = {
+    "pca": "X_pca",
+    "vae": "X_vae",
+    "uce": "X_uce",
+    "se600m": "X_se600m",
+}
+
+
+def latent_cache_key(cfg: Mapping[str, Any]) -> str:
+    """Which cached latents a run should read, resolved from the configured latent space.
+
+    The three latent spaces are compared against each other, so they must never share a cache: a
+    stale key is how a PCA run silently trains on foundation-model latents and the comparison
+    becomes meaningless. ``data.latents.key: auto`` resolves here; an explicit key is honoured as
+    written, for reading someone else's cache on purpose.
+    """
+    configured = cfg.get("data", {}).get("latents", {}).get("key", "auto")
+    if configured and configured != "auto":
+        return str(configured)
+
+    latent_space = cfg.get("model", {}).get("latent_space", {})
+    kind = latent_space.get("kind", "pca")
+    if kind == "foundation":
+        name = latent_space.get("foundation", {}).get("name", "uce")
+        if name not in LATENT_KEYS:
+            raise KeyError(f"unknown foundation encoder {name!r}; have {sorted(LATENT_KEYS)}")
+        return LATENT_KEYS[name]
+    if kind not in LATENT_KEYS:
+        raise KeyError(
+            f"unknown latent space {kind!r}; expected pca, foundation or vae"
+        )
+    return LATENT_KEYS[kind]

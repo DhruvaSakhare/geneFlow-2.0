@@ -1,0 +1,57 @@
+# The simple baselines. Include this instead of (or after) geneflow_base.yaml and set
+# `model.kind` to the one you want, or override it per run with `--model-kind`:
+#
+#   geneflow evaluate --config configs/train/baseline.yaml --model-kind additive
+#
+# Everything else about the run is unchanged: same split, same held-out line, same prediction
+# assembly, same cell-eval2 command. A floor measured through a different pipeline is not a
+# floor, which is the whole reason these live behind geneflow.models.predictor's interface
+# rather than in a script of their own.
+#
+# None of them is trained with gradients, so `geneflow train` has nothing to do for them; they
+# are fitted inside the evaluation call, which takes seconds, and there is no checkpoint.
+
+model:
+  kind: control_mean             # control_mean | additive | linear | nearest_neighbour
+
+baseline:
+  # Floor applied after the additive shift. It follows from the data's units, not from the
+  # model, so it sits above the per-baseline blocks: 0.0 for counts or log1p counts, null for
+  # KOLF2.1J's z-scores against same-batch NTCs, where negative values are the signal.
+  clip_min: 0.0
+
+  # Predict that the knockdown did nothing. The floor every metric must clear, and a high one:
+  # most of the transcriptome is unchanged by one knockdown, so population metrics flatter it
+  # while its predicted effect is exactly zero.
+  control_mean:
+    mode: cells                  # cells (keeps the real spread) | mean (no spread at all)
+
+  # The target gene's mean effect, pooled over the donor lines that measured it, added to the
+  # held-out line's control cells. Under leave-one-cell-line-out this is the baseline geneFlow
+  # has to beat: it carries the gene's effect across contexts with no model of context at all.
+  additive:
+    pool: mean                   # mean | median over the donor lines
+    shrinkage: 0.0               # pull towards the average effect of all perturbations, [0, 1]
+    fallback: global             # global | zero | error, for a gene never perturbed in training
+
+  # Ridge regression from a knowledge-layer embedding of the target gene onto its effect. Unlike
+  # the lookup it also predicts genes never perturbed in training, which is the held-out-
+  # perturbation question KOLF2.1J asks. Needs the embeddings on disk (external asset).
+  linear:
+    features: esmc               # which conditioning source supplies the gene vectors
+    alpha: 1.0                   # ridge penalty; the feature dim rivals the experiment count
+    standardise: true
+    fallback: global
+
+  # Borrow the effect of the k most similar training perturbations. The direct floor for the
+  # gene-knowledge conditioning: same premise, no model.
+  nearest_neighbour:
+    similarity: effect           # effect | features | graph
+    k: 1
+    weighting: similarity        # uniform | similarity
+    # Keep the gene out of its own neighbour list. Under leave-one-cell-line-out the gene was
+    # perturbed in the donor lines, so including it collapses this into the additive baseline.
+    exclude_self: true
+    min_similarity: null
+    fallback: global
+    pool: mean

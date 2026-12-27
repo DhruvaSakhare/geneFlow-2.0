@@ -1,0 +1,97 @@
+# Stage two on the real cluster files, continuing configs/train/pretrain_real.yaml.
+#
+#   sh scripts/hpc/submit.sh finetune --config configs/train/finetune_real.yaml \
+#       --pretrained /work3/s225191/geneflow2/checkpoints/pretrain_real/best.pt
+#
+# The question this stage asks, in the owner's words: fine-tune on some of KOLF2.1J's
+# perturbations and predict the rest. Which "rest" is the whole point, so it is named rather than
+# drawn at random — see stages.finetune.held_out_perturbations below.
+#
+# Same data layer as stage one (configs/data/two_stage.yaml), so both land on one gene axis and
+# the cached latent basis from stage one is reused rather than refitted. Units are log1p in both
+# stages; the departure from the atlas config's z-scoring is argued in the data layer.
+
+defaults:
+  - ../data/two_stage.yaml
+  - ../model/geneflow_two_stage.yaml
+
+train:
+  batch_size: 512
+  max_epochs: 20
+  patience: 5
+  lr: 1.0e-5                     # a tenth of stage one, so the pretrained transport survives
+  weight_decay: 1.0e-4
+  optimizer: adamw
+  scheduler: cosine
+  warmup_steps: 100
+  min_lr_ratio: 0.05
+  grad_clip: 1.0
+  device: cuda
+  num_workers: 4
+  checkpoint_dir: /work3/s225191/geneflow2/checkpoints
+  balance_cell_lines: false      # one context
+  # flow_loss, not energy_distance. Job 31143935 showed energy_distance selecting the LEAST
+  # trained checkpoint at every data size: across 1, 2 and 3 donors it picked epoch 0 and early
+  # stopping then fired at epoch 5 of 12. On the same held-out line the actual objective was
+  # improving the whole time (1 donor 1.970 -> 0.893, 2 donors 0.672 -> 0.227, 3 donors 0.248 ->
+  # 0.132) while energy_distance and mmd both ROSE. A barely-trained model predicts close to
+  # control, and an unnormalised distributional distance rewards that: any directional error costs
+  # more than not moving the cells at all. It is the same trap the additive baseline falls into —
+  # best correlation, chance discrimination. Selecting on it produced timid checkpoints.
+  #
+  # energy_distance was chosen because it needs no bandwidth and so compares across log1p and
+  # z-scored units. That reason lapsed when both stages were settled on log1p, and it was never
+  # worth selecting the wrong checkpoint for.
+  monitor: flow_loss
+  min_delta: 0.0
+  checkpoint_every_steps: 500
+  max_val_experiments: 32
+
+split:
+  strategy: held_out_perturbation
+  val_fraction: 0.1
+  test_fraction: 0.1
+  seed: 0
+
+stages:
+  finetune:
+    datasets: [kolf21j]
+    cell_line: KOLF2.1J
+    checkpoint_dir: /work3/s225191/geneflow2/checkpoints/finetune_real
+    pretrained: /work3/s225191/geneflow2/checkpoints/pretrain_real/best.pt
+    lr: 1.0e-5
+    max_epochs: 20
+    patience: 5
+    warmup_steps: 100
+    freeze: none
+    balance_cell_lines: false
+
+    # Derived lists, read from the files scripts/deg_filter.py writes. Not pasted here: they are
+    # 1,823 and 303 names long and they follow from a calibration, so a copy in YAML would fork
+    # the record. docs/kolf_degs.md records how the floor was calibrated and how to reproduce it.
+    #
+    #   perturbations           1,823 of the atlas's 11,687 clear |dlog1p| >= 0.20, the floor at
+    #                           which fake perturbations carved out of the controls fall silent.
+    #                           The paper's own 1,332 sits between floors 0.21 and 0.22.
+    #   held_out_perturbations  303 of those that NONE of the public lines perturbs. A random
+    #                           tenth would mostly be genes the pretraining saw knocked down in
+    #                           another line, which is a weaker claim than this project makes.
+    #                           test_fraction is unused as a result.
+    #
+    # 1,520 genes remain to fine-tune on; val_fraction takes 152 of them for selection.
+    perturbations: /work3/s225191/geneflow2/data/kolf_usable_perturbations.json
+    held_out_perturbations: /work3/s225191/geneflow2/data/kolf_novel_perturbations.json
+    val_fraction: 0.1
+    test_fraction: 0.1
+    seed: 0
+
+eval:
+  metrics: [population_wasserstein, delta_correlation, differential_expression_overlap, perturbation_discrimination]
+  top_k_de: 100
+  ablate_conditioning: false
+
+logging:
+  level: INFO
+  wandb:
+    enabled: false
+    project: geneflow

@@ -11,7 +11,8 @@ from collections.abc import Callable
 
 import torch
 
-from geneflow.models.velocity_field import VelocityField
+from geneflow.conditioning.tokens import ConditioningTokens
+from geneflow.models.velocity_field import CrossAttentionVelocityField, VelocityField
 
 
 def integrate(
@@ -58,13 +59,22 @@ def integrate(
 class FlowSampler:
     """Predicts a perturbed population from a control population.
 
+    Works with either velocity field: the cross-attention model, which conditions on
+    :class:`~geneflow.conditioning.tokens.ConditioningTokens`, and the FiLM baseline, which
+    takes a flat vector.
+
     Args:
         field: The trained velocity field.
         n_steps: Integration steps.
         method: Integration scheme.
     """
 
-    def __init__(self, field: VelocityField, n_steps: int = 50, method: str = "midpoint") -> None:
+    def __init__(
+        self,
+        field: VelocityField | CrossAttentionVelocityField,
+        n_steps: int = 50,
+        method: str = "midpoint",
+    ) -> None:
         self.field = field
         self.n_steps = n_steps
         self.method = method
@@ -73,22 +83,30 @@ class FlowSampler:
     def sample(
         self,
         z_control: torch.Tensor,
-        cond: torch.Tensor,
+        cond: torch.Tensor | ConditioningTokens,
         return_trajectory: bool = False,
     ) -> torch.Tensor:
         """Transport control latents to predicted perturbed latents.
 
         Args:
             z_control: Control cells, shape ``(n_cells, latent_dim)``.
-            cond: Conditioning, shape ``(n_cells, cond_dim)`` or ``(1, cond_dim)`` to broadcast
-                one ``(cell line, target gene)`` over the whole population.
+            cond: Conditioning tokens for the cross-attention field, or a
+                ``(n_cells, cond_dim)`` tensor for the FiLM one. A single row is broadcast over
+                the population, since one ``(cell line, target gene)`` pair conditions every
+                cell being transported.
             return_trajectory: Keep the intermediate states.
         """
         self.field.eval()
-        if cond.shape[0] == 1 and z_control.shape[0] != 1:
-            cond = cond.expand(z_control.shape[0], -1)
-        if cond.shape[0] != z_control.shape[0]:
-            raise ValueError("cond must have one row per cell, or exactly one row to broadcast")
+        n_cells = z_control.shape[0]
+        if isinstance(cond, ConditioningTokens):
+            cond = cond.expand(n_cells)
+        else:
+            if cond.shape[0] == 1 and n_cells != 1:
+                cond = cond.expand(n_cells, -1)
+            if cond.shape[0] != n_cells:
+                raise ValueError(
+                    "cond must have one row per cell, or exactly one row to broadcast"
+                )
 
         def velocity_fn(z: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
             return self.field(z, t, cond, z_source=z_control)

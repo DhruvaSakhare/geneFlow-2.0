@@ -1,0 +1,94 @@
+# Model settings shared by the two-stage regime (configs/train/pretrain.yaml and finetune.yaml).
+#
+# geneflow_base.yaml turns on every conditioning layer, which is where the project is going, not
+# where it starts. This file is the FIRST conditioning configuration: cell-line context plus the
+# STRING gene layer, and nothing else.
+#
+# Why this subset:
+#
+#   * cell_embedding  - the cell-line context, computed from the line's own control cells, so it
+#                       exists for a context the model has never seen. Kept in both stages even
+#                       though the fine-tuning side is a single context: dropping it between the
+#                       stages would change the model's input width, and the pretrained weights
+#                       would not transfer.
+#   * space           - STRING's frozen SPACE embeddings, which is the STRING layer in the form
+#                       that needs no training of its own. The GNN over the same graph (`gnn`) is
+#                       the other form of the same layer and is the planned ablation arm; it is a
+#                       trained module, so putting it in stage two at a low LR would confound
+#                       "did fine-tuning help" with "did the graph encoder converge".
+#
+# Left off for now, with reasons rather than by oversight:
+#
+#   * tf_activity     - needs decoupleR over CollecTRI per line; one test context makes it nearly
+#                       constant on the fine-tuning side.
+#   * go, depmap, esmc- external assets not on the cluster yet.
+#   * paper           - per-paper text embedding. Dataset-level, so under a two-stage regime it
+#                       is close to a stage indicator: it would tell the model which stage a cell
+#                       came from, which is exactly the shortcut to avoid here.
+#   * literature      - per-gene literature embeddings are skipped for this first configuration.
+#
+# Adding a layer later changes the conditioning width, so a pretrained checkpoint does not carry
+# over: re-run stage one when this list changes.
+
+defaults:
+  - geneflow_base.yaml
+
+model:
+  kind: geneflow
+
+  latent_space:
+    kind: pca                    # cheapest space that inverts itself; compare the others later
+    pca:
+      latent_dim: 128
+      whiten: true
+      fit_on: train_lines_only
+
+  velocity_field:
+    conditioning: cross_attention  # masking a layer is the ablation; see conditioning/tokens.py
+    width: 1024
+    depth: 6
+    time_dim: 128
+    dropout: 0.0
+    condition_on_source: true
+    token_dim: 256
+    n_heads: 8
+
+  flow:
+    sigma: 0.0
+    coupling: independent
+    time_sampler: uniform
+
+  sampling:
+    n_steps: 50
+    method: midpoint
+
+conditioning:
+  append_coverage: true
+  standardise: true
+  sources:
+    cell_embedding:
+      enabled: true
+      include_dispersion: true
+    space:
+      enabled: true
+      # Confirmed on the cluster, 2026-12-26: derived/string64.npz is a 64-dim embedding of
+      # STRING v12 at min_score 400 over 18,533 genes, keyed by gene symbol with a `have` mask
+      # (287 rows absent). No alias table is needed — the file is already symbol-keyed, not
+      # protein-id-keyed. Coverage of the panel that matters: 1,670 of the 1,823 usable KOLF2.1J
+      # perturbations (91.6%), and 255 of the 303 usable genes novel to KOLF2.1J (84.2%), so the
+      # gene-knowledge layer has something to say about most of the set it will be judged on.
+      dim: 64                    # the file's real width; checked against it at load time
+      embeddings: /work3/s225191/vcc/data/derived/string64.npz
+      aliases: null              # STRING protein.aliases, needed only for protein-id-keyed files
+    tf_activity: { enabled: false }
+    gnn:         { enabled: false }   # the ablation arm against `space`
+    go:          { enabled: false }
+    depmap:      { enabled: false }
+    esmc:        { enabled: false }
+    paper:       { enabled: false }
+
+# The ablation sweep is a later phase and retrains per layer; with two layers enabled there is
+# little to sweep yet.
+ablation:
+  enabled: false
+  layers: [cell_embedding, space]

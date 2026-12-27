@@ -1,0 +1,76 @@
+# KOLF2.1J iPSC Perturbation Cell Atlas, the copy on the cluster (docs/hpc.md).
+#
+# configs/data/kolf21j.yaml describes the same atlas from the paper's figures and a local path;
+# this file is the surveyed article: the real filename, the real obs column (`gene_target`), the
+# real control label (`NTC` — not `non-targeting`), and a var indexed by symbol with `gene_ids`
+# alongside.
+#
+# The reason this is the hardest file in the collection:
+#
+#   2,659,209 cells x 37,567 genes, 189 GB, column-compressed.
+#
+# Column-compressed means a cell's values are scattered across 37,567 column segments, so there
+# is no cheap way to read one cell. geneflow.data.loaders answers that by reading obs first
+# (cheap), choosing the cells from obs, and then sweeping the columns ONCE to fill exactly those
+# cells. The per-group cap below is what keeps the result in memory: it is not a tuning knob,
+# it is the thing that makes the file loadable. 2.66M cells dense at this width would be ~400 GB.
+#
+# A single iPSC line: leave-one-cell-line-out does not apply, there is no second context. The
+# split holds out perturbations, which answers the other question — an unseen knockdown in a
+# familiar context.
+data:
+  name: kolf21j
+  root: /work3/s225191/vcc/data/public/nourreddine_2024_kolf
+  format: h5ad
+  path: KOLF_Pan_Genome_QC_Filtered.h5ad
+  cell_line: KOLF2.1J
+  control_label: NTC                 # 146,747 cells
+
+  obs_keys:
+    target_gene: gene_target
+    cell_line: null
+    batch: batch                     # required by zscore_against_ntc below; confirm the column
+                                     # name on the cluster before the first real run
+
+  var_keys:
+    index: symbol
+    ensembl_column: gene_ids
+    feature_space: symbol
+
+  read:
+    chunk_size: 20000
+    max_cells_per_group: 200         # 1,332 perturbations x 200 x 37,567 genes is already ~40 GB
+    max_control_cells: 20000         # the denominator of every effect, and of the z-scoring
+    min_cells_per_group: 20
+
+  # The atlas's own batch handling: z-score each cell against the NTCs of its own batch, after
+  # library-size normalisation. Note the consequence of the cap above — the statistics come from
+  # the NTC cells that were kept, so max_control_cells trades memory against how well each
+  # batch's zero is estimated. min_controls_per_batch is the floor that refuses to pretend.
+  preprocessing:
+    target_sum: 1.0e4
+    log1p: true
+    zscore_against_ntc: true
+    min_controls_per_batch: 10
+
+  filter:
+    min_degs: 10
+    deg_counts: null
+
+  latents:
+    # The shared latent basis: ONE directory for every dataset and both training stages. The
+    # encoder is fitted once, on the first stage's training side, and reloaded afterwards. Fitting
+    # a second PCA for the fine-tuning stage would give it a differently rotated space, and the
+    # pretrained weights loaded into it would describe coordinates that no longer exist — nothing
+    # would crash, the run would just mean nothing. The file inside is named for the latent space
+    # (X_pca.npz, X_vae.pt), so the three spaces never share one.
+    basis: data/latents/basis
+    cache: data/latents/kolf21j
+    key: auto
+
+split:
+  strategy: held_out_perturbation
+  val_fraction: 0.1
+  test_fraction: 0.1
+  n_folds: 5
+  seed: 0

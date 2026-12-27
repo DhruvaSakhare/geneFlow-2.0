@@ -1,6 +1,10 @@
 #!/bin/bash
 ### SLURM variant of scripts/train.sh, for clusters that use sbatch instead of LSF.
 ###
+### Single-stage training. The two-stage regime is LSF-only so far: see scripts/hpc/pretrain.sh
+### and scripts/hpc/finetune.sh, and `geneflow pretrain` / `geneflow finetune` to run the stages
+### directly under sbatch.
+###
 ###   submit:  sbatch scripts/train_slurm.sh
 ###   status:  squeue -u $USER
 ###   kill:    scancel <jobid>
@@ -16,11 +20,11 @@
 
 set -euo pipefail
 
-GENEFLOW_ENV="${GENEFLOW_ENV:-$HOME/miniforge3}"
+GENEFLOW_ENV="${GENEFLOW_ENV:-$HOME/geneflow2/venv}"
 GENEFLOW_WORK="${GENEFLOW_WORK:-$HOME/geneflow2}"
 HELD_OUT_LINE="${HELD_OUT_LINE:-HepG2}"
 
-source "$GENEFLOW_ENV/bin/activate" geneflow2
+source "$GENEFLOW_ENV/bin/activate"
 
 cd "${SLURM_SUBMIT_DIR:-$PWD}"
 mkdir -p logs "$GENEFLOW_WORK/checkpoints"

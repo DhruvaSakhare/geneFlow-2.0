@@ -1,0 +1,38 @@
+# Public CRISPRi Perturb-seq, seven cell lines.
+# Paths are local and gitignored; perturbation counts are from the source atlases.
+data:
+  name: perturb_seq
+  root: data/perturb_seq
+  control_label: non-targeting
+  cell_lines:
+    K562:    { path: K562.h5ad,    n_perturbations: 2161 }
+    HEK293T: { path: HEK293T.h5ad, n_perturbations: 1847 }
+    HCT116:  { path: HCT116.h5ad,  n_perturbations: 1569 }
+    Jurkat:  { path: Jurkat.h5ad,  n_perturbations: 905 }
+    RPE1:    { path: RPE1.h5ad,    n_perturbations: 783 }
+    H1:      { path: H1.h5ad,      n_perturbations: 292 }
+    HepG2:   { path: HepG2.h5ad,   n_perturbations: 255 }
+
+  obs_keys:
+    cell_line: cell_line
+    target_gene: target_gene
+
+  preprocessing:
+    target_sum: 1.0e4
+    log1p: true
+    n_highly_variable: 4000
+    min_cells_per_perturbation: 20   # drop experiments too small for a population comparison
+
+  latents:
+    # The shared latent basis: ONE directory for every dataset and both training stages. The
+    # encoder is fitted once, on the first stage's training side, and reloaded afterwards. Fitting
+    # a second PCA for the fine-tuning stage would give it a differently rotated space, and the
+    # pretrained weights loaded into it would describe coordinates that no longer exist — nothing
+    # would crash, the run would just mean nothing. The file inside is named for the latent space
+    # (X_pca.npz, X_vae.pt), so the three spaces never share one.
+    basis: data/latents/basis
+    cache: data/latents          # written by `geneflow encode`
+    # One cache per latent space, since pca/foundation/vae are compared against each other and
+    # must never share a cache. `geneflow encode` resolves this from model.latent_space.kind;
+    # the default config uses PCA, so a stale X_uce here would silently train on the wrong space.
+    key: auto                    # auto | X_pca | X_uce | X_se600m | X_vae

@@ -1,0 +1,64 @@
+# Replogle 2022 CRISPRi, as surveyed on the cluster on 2026-12-26 (docs/hpc.md).
+#
+# Three files, three contexts, one convention: var is indexed by gene symbol with `ensembl_id`
+# alongside, the perturbation column is `perturbation` and the control label is `control` —
+# NOT `non-targeting`, which is what the VCC files use and what this project's default is. That
+# one word is the difference between a control population and an empty one.
+#
+# K562 appears twice, as the essential-gene screen and the genome-wide screen, and they are kept
+# as separate contexts rather than merged: they are different libraries at different depths, and
+# merging them would make "hold K562 out" hold out only half of it. The genome-wide file is
+# 1.99M cells, so its cap is the tighter one.
+data:
+  name: replogle_2022
+  root: /work3/s225191/vcc/data/public
+  format: h5ad
+  control_label: control
+
+  cell_lines:
+    K562_essential: { path: replogle_2022_k562_essential.h5ad }   # 310,385 x 8,563
+    K562_gwps:      { path: replogle_2022_k562_gwps.h5ad }        # 1,989,578 x 8,248
+    RPE1:           { path: replogle_2022_rpe1.h5ad }             # 247,914 x 8,749
+
+  obs_keys:
+    target_gene: perturbation
+    cell_line: null              # constant per file; the context comes from the key above
+    batch: null                  # no batch column surveyed; see preprocessing below
+
+  var_keys:
+    index: symbol
+    ensembl_column: ensembl_id
+    feature_space: symbol
+
+  # 1.99M cells in the genome-wide file. The cap is what makes it loadable at all; 500 cells is
+  # an order of magnitude above cell-eval2's 50-cell floor, and the controls get more because
+  # every experiment in the context is measured against them.
+  read:
+    chunk_size: 50000
+    max_cells_per_group: 500
+    max_control_cells: 5000
+    min_cells_per_group: 20
+
+  # Raw counts on disk, so normalisation happens at load. No z-scoring: these lines have no
+  # surveyed batch column, and z-scoring against a single pooled control pool is not the same
+  # claim as the KOLF2.1J atlas's same-batch version.
+  preprocessing:
+    target_sum: 1.0e4
+    log1p: true
+    zscore_against_ntc: false
+
+  latents:
+    # The shared latent basis: ONE directory for every dataset and both training stages. The
+    # encoder is fitted once, on the first stage's training side, and reloaded afterwards. Fitting
+    # a second PCA for the fine-tuning stage would give it a differently rotated space, and the
+    # pretrained weights loaded into it would describe coordinates that no longer exist — nothing
+    # would crash, the run would just mean nothing. The file inside is named for the latent space
+    # (X_pca.npz, X_vae.pt), so the three spaces never share one.
+    basis: data/latents/basis
+    cache: data/latents/replogle_2022
+    key: auto
+
+split:
+  strategy: leave_one_line_out
+  n_val_lines: 1
+  seed: 0

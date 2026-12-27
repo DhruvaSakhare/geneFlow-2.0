@@ -1,0 +1,65 @@
+# X-Atlas/Orion: HCT116 and HEK293T (docs/hpc.md).
+#
+# A config slot, deliberately. These two lines are the only ones in the collection that are not
+# h5ad: each parquet row is a cell carrying `gene_token_id` and `gene_expression` lists, and
+# `metadata/gene_metadata.parquet` is what turns those integer tokens into gene names. The
+# reader lives in geneflow.data.xatlas; geneflow.data.loaders.load_population refuses this
+# format outright rather than guessing, because the two backends share only the (obs, X) chunk
+# contract and nothing below it.
+#
+# What is shared is everything after the read: once the parquet reader yields (obs chunk,
+# expression chunk) pairs, geneflow.data.loaders.assemble_population does the grouping, the
+# deduplication, the capping and the normalisation for these lines exactly as it does for the
+# h5ad ones. That is why the whole spec is spelled out here and not only the paths.
+#
+# The control label is `Non-Targeting` — capitalised, unlike every other file in the collection.
+# It was surveyed in HCT116 and is ASSUMED for HEK293T.
+data:
+  name: xatlas_orion
+  root: /work3/s225191/vcc/data/xatlas_orion
+  format: xatlas_parquet
+  control_label: Non-Targeting
+
+  cell_lines:
+    HCT116:
+      paths: [data/HCT116_*.parquet]     # 109 files, 3,409,169 x 38,606
+    HEK293T:
+      paths: [data/HEK293T_*.parquet]    # 223 files, 4,534,299 x 38,606
+
+  obs_keys:
+    target_gene: gene_target
+    cell_line: null
+    batch: null
+
+  var_keys:
+    index: token_id
+    feature_space: symbol
+    gene_metadata: metadata/gene_metadata.parquet
+
+  # 7.9M cells across the two lines. The caps matter more here than anywhere else.
+  read:
+    chunk_size: 50000
+    max_cells_per_group: 300
+    max_control_cells: 5000
+    min_cells_per_group: 20
+
+  preprocessing:
+    target_sum: 1.0e4
+    log1p: true
+    zscore_against_ntc: false
+
+  latents:
+    # The shared latent basis: ONE directory for every dataset and both training stages. The
+    # encoder is fitted once, on the first stage's training side, and reloaded afterwards. Fitting
+    # a second PCA for the fine-tuning stage would give it a differently rotated space, and the
+    # pretrained weights loaded into it would describe coordinates that no longer exist — nothing
+    # would crash, the run would just mean nothing. The file inside is named for the latent space
+    # (X_pca.npz, X_vae.pt), so the three spaces never share one.
+    basis: data/latents/basis
+    cache: data/latents/xatlas_orion
+    key: auto
+
+split:
+  strategy: leave_one_line_out
+  n_val_lines: 1
+  seed: 0

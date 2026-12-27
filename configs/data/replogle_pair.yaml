@@ -1,0 +1,63 @@
+# Replogle 2022, two contexts only — the cheapest honest leave-one-line-out on real data.
+#
+# Why this exists alongside replogle_2022.yaml: the full three-context config includes the
+# genome-wide K562 file (1.99M cells, 9,866 perturbations), and the per-group cap does not bound
+# the number of *groups*. At 50 cells a group that file alone is 9,866 x 50 x 8,248 x float32,
+# about 16 GB resident, before anything is scored. This config drops it, so the first real
+# baseline pass fits in a modest job and answers the question it is for: does pooling one line's
+# effects transfer to another line at all.
+#
+# Everything else — paths, columns, the `control` label that is NOT `non-targeting`, the symbol
+# var index — is copied from replogle_2022.yaml and surveyed in docs/hpc.md.
+data:
+  name: replogle_pair
+  root: /work3/s225191/vcc/data/public
+  format: h5ad
+  control_label: control
+
+  cell_lines:
+    K562_essential: { path: replogle_2022_k562_essential.h5ad }   # 310,385 x 8,563, 2,057 perts
+    RPE1:           { path: replogle_2022_rpe1.h5ad }             # 247,914 x 8,749, 2,393 perts
+
+  obs_keys:
+    target_gene: perturbation
+    cell_line: null
+    batch: null
+
+  var_keys:
+    index: symbol
+    ensembl_column: ensembl_id
+    feature_space: symbol
+
+  # 50 cells a perturbation is at cell-eval2's floor, which is the point: this pass is for a
+  # first signal, not for a reported number. The controls keep a larger pool because every
+  # effect in the context is measured against them.
+  # chunk_size is the memory knob, not max_cells_per_group: the loader expands one chunk of
+  # cells to dense before filtering, so 50,000 x 8,563 in float64 is 3.4 GB per chunk before
+  # copies, and a 32 GB job died on it. 5,000 keeps a chunk at a few hundred megabytes.
+  read:
+    chunk_size: 5000
+    max_cells_per_group: 50
+    max_control_cells: 3000
+    min_cells_per_group: 20
+
+  preprocessing:
+    target_sum: 1.0e4
+    log1p: true
+    zscore_against_ntc: false
+
+  latents:
+    # The shared latent basis: ONE directory for every dataset and both training stages. The
+    # encoder is fitted once, on the first stage's training side, and reloaded afterwards. Fitting
+    # a second PCA for the fine-tuning stage would give it a differently rotated space, and the
+    # pretrained weights loaded into it would describe coordinates that no longer exist — nothing
+    # would crash, the run would just mean nothing. The file inside is named for the latent space
+    # (X_pca.npz, X_vae.pt), so the three spaces never share one.
+    basis: data/latents/basis
+    cache: data/latents/replogle_pair
+    key: auto
+
+split:
+  strategy: leave_one_line_out
+  n_val_lines: 1
+  seed: 0

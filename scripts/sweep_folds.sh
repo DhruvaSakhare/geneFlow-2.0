@@ -11,7 +11,11 @@ set -eu
 
 LINES="${LINES:-K562 HEK293T HCT116 Jurkat RPE1 H1 HepG2}"
 
+# From the Mac, send the code once rather than once per job.
+. scripts/hpc/config.sh
+on_cluster || sh scripts/hpc/sync.sh
+
 for line in $LINES; do
     echo "submitting fold: held out = $line"
-    bsub -J "geneflow2-$line" -env "all, HELD_OUT_LINE=$line" < scripts/train.sh
+    sh scripts/hpc/submit.sh train --no-sync --name "geneflow2-$line" --held-out-line "$line"
 done

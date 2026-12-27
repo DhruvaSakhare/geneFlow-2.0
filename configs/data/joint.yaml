@@ -1,0 +1,101 @@
+# Joint training over both datasets.
+#
+# This file exists to make the awkward parts explicit rather than let a concatenation hide
+# them. The two datasets are not interchangeable:
+#
+#   * perturb_seq  - seven cell lines, log1p counts, leave-one-cell-line-out. The challenge's
+#                    question: a familiar knockdown in an unseen context.
+#   * kolf21j      - one iPSC line, z-scored against same-batch NTCs, held-out perturbations.
+#                    A different question: an unseen knockdown in a familiar context.
+#
+# Three things have to be decided here, and none of them has a safe default:
+#
+#   1. units        - z-score vs log1p. Stacking them is training on two distributions as one.
+#                     Refused unless training.allow_mixed_units is set, which should only be set
+#                     together with the dataset conditioning token below.
+#   2. gene space   - intersection (honest, costs coverage) vs union (coverage, invents zeros)
+#                     vs reference (one dataset's panel is the truth).
+#   3. weighting    - 2.5M cells against seven Perturb-seq lines. 'proportional' is a KOLF2.1J
+#                     run with a garnish; 'equal' memorises the small side. 'sqrt' is the
+#                     compromise, not the right answer.
+defaults:
+  - ../model/geneflow_base.yaml
+
+datasets:
+  perturb_seq:
+    data:
+      name: perturb_seq
+      root: data/perturb_seq
+      control_label: non-targeting
+      cell_lines:
+        K562:    { path: K562.h5ad }
+        HEK293T: { path: HEK293T.h5ad }
+        HCT116:  { path: HCT116.h5ad }
+        Jurkat:  { path: Jurkat.h5ad }
+        RPE1:    { path: RPE1.h5ad }
+        H1:      { path: H1.h5ad }
+        HepG2:   { path: HepG2.h5ad }
+      obs_keys:
+        cell_line: cell_line
+        target_gene: target_gene
+      preprocessing:
+        target_sum: 1.0e4
+        log1p: true
+        zscore_against_ntc: false
+      latents:
+        # Both datasets name the SAME basis directory on purpose: one latent space across the
+        # run and across the two stages. build_dataloaders refuses a config whose datasets name
+        # different ones, because that is two coordinate systems declared in config.
+        basis: data/latents/basis
+        cache: data/latents/perturb_seq
+        key: auto
+    split:
+      strategy: leave_one_line_out
+      n_val_lines: 1
+      seed: 0
+
+  kolf21j:
+    data:
+      name: kolf21j
+      root: data/kolf21j
+      path: kolf21j.h5ad
+      cell_line: KOLF2.1J
+      control_label: non-targeting
+      obs_keys:
+        target_gene: target_gene
+        batch: batch
+        control_flag: is_ntc
+      preprocessing:
+        target_sum: 1.0e4
+        log1p: true
+        zscore_against_ntc: true
+        min_controls_per_batch: 10
+      latents:
+        basis: data/latents/basis      # the same directory as perturb_seq above; see there
+        cache: data/latents/kolf21j
+        key: auto
+    split:
+      strategy: held_out_perturbation
+      val_fraction: 0.1
+      test_fraction: 0.1
+      n_folds: 5
+      seed: 0
+
+joint:
+  # Which dataset the headline number comes from. A joint run that averages a held-out iPSC
+  # perturbation with a held-out cancer line is adding two different claims together.
+  evaluation_dataset: perturb_seq
+
+  gene_space:
+    policy: intersection     # intersection | union | reference
+    reference: null          # dataset name, for policy: reference
+    min_datasets: null       # overrides the policy threshold; null = policy default
+
+  weighting:
+    scheme: sqrt             # proportional | equal | sqrt | explicit
+    explicit: null           # {perturb_seq: 0.5, kolf21j: 0.5} for scheme: explicit
+
+train:
+  # Off by default on purpose: see note 1 above. Turning it on without the dataset token means
+  # the model is fitting z-scores and log1p counts as if they were the same quantity.
+  allow_mixed_units: false

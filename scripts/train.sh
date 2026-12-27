@@ -1,12 +1,19 @@
 #!/bin/sh
 ### DTU GBAR / LSF submission template for geneFlow 2.0 training on a single A100.
 ###
-###   submit:  bsub < scripts/train.sh
+### Single-stage training. For the two-stage regime (pretrain on the seven public lines, then
+### fine-tune on KOLF2.1J over a subset of its perturbations) use scripts/hpc/pretrain.sh and
+### scripts/hpc/finetune.sh instead:
+###
+###   sh scripts/hpc/submit.sh pretrain --held-out-line HepG2
+###   sh scripts/hpc/submit.sh finetune --pretrained .../checkpoints/pretrain/HepG2/best.pt
+###
+###   submit:  sh scripts/hpc/submit.sh train --held-out-line K562
 ###   status:  bstat -u $USER      or   bjobs
 ###   kill:    bkill <jobid>
 ###
-### Override the held-out cell line per fold with:
-###   bsub -J "geneflow-K562" -env "all, HELD_OUT_LINE=K562" < scripts/train.sh
+### Plain `bsub < scripts/train.sh` also works, from the code directory on a login node, and
+### uses the defaults below.
 
 #BSUB -J geneflow2-train
 #BSUB -q gpua100
@@ -23,11 +30,12 @@ set -eu
 
 # ---- environment -------------------------------------------------------------
 # PyTorch cu126 wheels ship their own CUDA libraries, so no CUDA module is needed.
-GENEFLOW_ENV="${GENEFLOW_ENV:-/work3/$USER/miniforge3}"
+GENEFLOW_ENV="${GENEFLOW_ENV:-/work3/$USER/geneflow2/venv}"
 GENEFLOW_WORK="${GENEFLOW_WORK:-/work3/$USER/geneflow2}"
 HELD_OUT_LINE="${HELD_OUT_LINE:-HepG2}"
+CONFIG="${CONFIG:-configs/train/default.yaml}"
 
-. "$GENEFLOW_ENV/bin/activate" geneflow2
+. "$GENEFLOW_ENV/bin/activate"
 
 cd "$LS_SUBCWD"
 mkdir -p logs "$GENEFLOW_WORK/checkpoints"
@@ -40,7 +48,7 @@ nvidia-smi || true
 
 # ---- run ---------------------------------------------------------------------
 geneflow train \
-    --config configs/train/default.yaml \
+    --config "$CONFIG" \
     --held-out-line "$HELD_OUT_LINE" \
     --checkpoint-dir "$GENEFLOW_WORK/checkpoints/$HELD_OUT_LINE"
 

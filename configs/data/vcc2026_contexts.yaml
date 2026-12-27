@@ -1,0 +1,62 @@
+# Virtual Cell Challenge 2026, contexts A-F (docs/hpc.md).
+#
+# These are the prediction inputs, not training data: each file is ~18,400 control cells of one
+# held-out context and nothing else. Loading them through the same code path as everything else
+# is the point — the controls a model is asked to transform have to be normalised and put on the
+# same gene axis as the cells it was trained on, and doing that in a separate script is how a
+# submission ends up scored in different units from the training data.
+#
+# Loading one of these gives a PopulationData with a control matrix per context and an empty
+# `perturbed`. The split strategy below is therefore nominal; nothing here is trained on.
+#
+# ASSUMED, not surveyed: the per-context filenames. docs/hpc.md records the directory and the
+# `context_*.h5ad` pattern but not the exact names, so check these against the cluster before
+# the first submission run.
+data:
+  name: vcc2026
+  root: /work3/s225191/vcc/data/controls_final
+  format: h5ad
+  control_label: non-targeting
+
+  cell_lines:
+    A: { path: context_A.h5ad }      # 18,400 x 18,533 each
+    B: { path: context_B.h5ad }
+    C: { path: context_C.h5ad }
+    D: { path: context_D.h5ad }
+    E: { path: context_E.h5ad }
+    F: { path: context_F.h5ad }
+
+  obs_keys:
+    target_gene: target_gene
+    cell_line: null
+    batch: null
+
+  var_keys:
+    index: symbol
+    feature_space: symbol
+
+  read:
+    chunk_size: 20000
+    max_cells_per_group: null        # controls only, and all of them are wanted
+    min_cells_per_group: 1
+
+  preprocessing:
+    target_sum: 1.0e4
+    log1p: true
+    zscore_against_ntc: false
+
+  latents:
+    # The shared latent basis: ONE directory for every dataset and both training stages. The
+    # encoder is fitted once, on the first stage's training side, and reloaded afterwards. Fitting
+    # a second PCA for the fine-tuning stage would give it a differently rotated space, and the
+    # pretrained weights loaded into it would describe coordinates that no longer exist — nothing
+    # would crash, the run would just mean nothing. The file inside is named for the latent space
+    # (X_pca.npz, X_vae.pt), so the three spaces never share one.
+    basis: data/latents/basis
+    cache: data/latents/vcc2026
+    key: auto
+
+split:
+  strategy: leave_one_line_out
+  n_val_lines: 1
+  seed: 0

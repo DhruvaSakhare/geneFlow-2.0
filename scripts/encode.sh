@@ -2,7 +2,7 @@
 ### DTU GBAR / LSF submission template for the one-off encoding pass: run the
 ### single-cell foundation model over every cell line and cache the latents.
 ###
-###   submit:  bsub < scripts/encode.sh
+###   submit:  sh scripts/hpc/submit.sh encode
 ###
 ### This is the expensive preprocessing step; training then reads the cached latents
 ### rather than re-running the foundation model every epoch.
@@ -20,12 +20,13 @@
 
 set -eu
 
-GENEFLOW_ENV="${GENEFLOW_ENV:-/work3/$USER/miniforge3}"
+GENEFLOW_ENV="${GENEFLOW_ENV:-/work3/$USER/geneflow2/venv}"
+CONFIG="${CONFIG:-configs/train/default.yaml}"
 DATA_ROOT="${DATA_ROOT:-data/perturb_seq}"
 LATENT_ROOT="${LATENT_ROOT:-data/latents}"
 LINES="${LINES:-K562 HEK293T HCT116 Jurkat RPE1 H1 HepG2}"
 
-. "$GENEFLOW_ENV/bin/activate" geneflow2
+. "$GENEFLOW_ENV/bin/activate"
 
 cd "$LS_SUBCWD"
 mkdir -p logs "$LATENT_ROOT"
@@ -38,7 +39,7 @@ nvidia-smi || true
 for line in $LINES; do
     echo "encoding $line"
     geneflow encode \
-        --config configs/train/default.yaml \
+        --config "$CONFIG" \
         --input "$DATA_ROOT/$line.h5ad" \
         --out "$LATENT_ROOT/$line.latents.npz"
 done

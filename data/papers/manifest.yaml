@@ -1,0 +1,47 @@
+# Source papers behind geneFlow's training data, one record per publication.
+#
+# This manifest is the paper conditioning layer's only input. Text is NOT kept here: each
+# section either holds a short inline note or points at a file under data/papers/text/, which
+# is gitignored, so full paper text never lands in a diff. A paper declared with no text yet is
+# still useful — it records which cell lines belong to which dataset, and its token degrades to
+# a masked one until the text arrives.
+#
+# After editing, rebuild the cached embeddings:
+#     python scripts/embed_papers.py --manifest data/papers/manifest.yaml --backend hashing
+#
+# Sections, in the order they are embedded by default:
+#   context      — the cellular system: line, differentiation state, culture
+#   design       — CRISPRi system, guide library, MOI, selection, day of harvest, batches
+#   perturbation — which genes were targeted and how they were chosen
+#   readout      — sequencing platform, depth, QC, how controls were defined
+#   abstract     — the abstract, for a cheap "paper-level gist" variant
+
+papers:
+  - id: kolf21j_atlas
+    title: ""                      # fill from the paper
+    dataset: kolf21j
+    doi: ""                        # fill from the paper
+    cell_lines: [KOLF2.1J]
+    notes: >-
+      iPSC Perturbation Cell Atlas, the first dataset in the project. Code at
+      github.com/y-doctor/KOLF2.1J_Perturbation_Cell_Atlas; raw data comes via the
+      corresponding author. Single cell line, so this paper's token is constant across the
+      whole dataset and only becomes informative once a second dataset is in training.
+    sections:
+      context: { file: text/kolf21j_atlas.context.txt }
+      design: { file: text/kolf21j_atlas.design.txt }
+      perturbation: { file: text/kolf21j_atlas.perturbation.txt }
+      readout: { file: text/kolf21j_atlas.readout.txt }
+      abstract: { file: text/kolf21j_atlas.abstract.txt }
+
+# One record per CRISPRi Perturb-seq publication behind the seven thesis cell lines. Add them as
+# the datasets land; `cell_lines` must use the same names as the loaded data, or the layer will
+# silently cover nothing. Check with PaperCorpus.without_text() and PaperContext.covers().
+#
+#  - id: <short_id>
+#    title: ""
+#    dataset: <dataset_id>
+#    doi: ""
+#    cell_lines: [<line>, ...]
+#    sections:
+#      design: { file: text/<short_id>.design.txt }

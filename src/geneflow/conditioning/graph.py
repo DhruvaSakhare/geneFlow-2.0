@@ -1,0 +1,294 @@
+"""The gene-gene graph behind the GNN conditioning source.
+
+Two networks are in scope, and they say different things:
+
+- **STRING** — undirected functional association between proteins, edges weighted by a combined
+  confidence score. This is the same network the precomputed node2vec embedding comes from,
+  which is the point: the GNN and the fixed embedding read the same graph, so the comparison
+  between them is about message passing versus a frozen vector, not about the data.
+- **CollecTRI** — directed, signed transcription-factor to target regulation. Already used on
+  the cell-line side for TF activity; on the gene side it says what the knocked-down gene
+  regulates, which is closer to what a CRISPRi knockdown actually does.
+
+The graph itself is an external asset and is not in this repository. Loading is deliberately
+left unimplemented rather than faked, because a silently wrong adjacency would produce
+plausible-looking numbers.
+"""
+
+from __future__ import annotations
+
+import gzip
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import IO, TYPE_CHECKING
+
+import numpy as np
+import torch
+
+from geneflow.utils.logging import get_logger
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    from geneflow.conditioning.symbols import SymbolResolver
+
+logger = get_logger("graph")
+
+
+@contextmanager
+def _open_maybe_gzip(path: str | Path) -> Iterator[IO[str]]:
+    """Open a text file that may or may not be gzipped, by its suffix."""
+    path = Path(path)
+    handle = (
+        gzip.open(path, "rt", encoding="utf-8")
+        if path.suffix == ".gz"
+        else path.open("r", encoding="utf-8")
+    )
+    try:
+        yield handle
+    finally:
+        handle.close()
+
+
+@dataclass
+class GeneGraph:
+    """A gene-gene graph in edge-list form.
+
+    Attributes:
+        gene_names: Node order; row ``i`` of any embedding is ``gene_names[i]``.
+        edge_index: Shape ``(2, n_edges)``, source row then destination row.
+        edge_weight: Shape ``(n_edges,)``. STRING combined scores rescaled to ``(0, 1]``, or
+            signed CollecTRI weights.
+        directed: Whether edges are one-way. STRING is not, CollecTRI is.
+        symmetrised: Whether both directions are already present in ``edge_index``. An edge list
+            normally names each association once, even an undirected one, so this starts False
+            and :meth:`to_undirected` is what materialises the reverses. Without that step
+            messages only ever flow the way the file happened to list the pair.
+    """
+
+    gene_names: list[str]
+    edge_index: torch.Tensor
+    edge_weight: torch.Tensor
+    directed: bool = False
+    symmetrised: bool = False
+
+    def __post_init__(self) -> None:
+        if self.edge_index.ndim != 2 or self.edge_index.shape[0] != 2:
+            raise ValueError(f"edge_index must be (2, n_edges), got {tuple(self.edge_index.shape)}")
+        if self.edge_weight.shape != (self.edge_index.shape[1],):
+            raise ValueError(
+                f"edge_weight {tuple(self.edge_weight.shape)} does not match "
+                f"{self.edge_index.shape[1]} edges"
+            )
+        if self.n_edges and int(self.edge_index.max()) >= self.n_genes:
+            raise ValueError("edge_index refers to a node beyond gene_names")
+
+    @property
+    def n_genes(self) -> int:
+        return len(self.gene_names)
+
+    @property
+    def n_edges(self) -> int:
+        return int(self.edge_index.shape[1])
+
+    def index_of(self, genes: list[str]) -> torch.Tensor:
+        """Row indices for gene symbols, ``-1`` where the graph has no such node.
+
+        Coverage matters here: STRING misses a slice of target genes, and a gene that is absent
+        must become a masked token rather than row zero's embedding.
+        """
+        lookup = {gene: i for i, gene in enumerate(self.gene_names)}
+        return torch.tensor([lookup.get(gene, -1) for gene in genes], dtype=torch.long)
+
+    def to_undirected(self) -> GeneGraph:
+        """Materialise the reverse of every edge, so messages flow both ways.
+
+        Idempotent: a graph that already holds both directions is returned unchanged.
+        """
+        if self.symmetrised:
+            return self
+        return GeneGraph(
+            gene_names=list(self.gene_names),
+            edge_index=torch.cat([self.edge_index, self.edge_index.flip(0)], dim=1),
+            edge_weight=torch.cat([self.edge_weight, self.edge_weight]),
+            directed=False,
+            symmetrised=True,
+        )
+
+    def add_self_loops(self, weight: float = 1.0) -> GeneGraph:
+        """Add a self-loop per node, so a gene keeps its own state through message passing."""
+        loops = torch.arange(self.n_genes).repeat(2, 1)
+        return GeneGraph(
+            gene_names=list(self.gene_names),
+            edge_index=torch.cat([self.edge_index, loops], dim=1),
+            edge_weight=torch.cat([self.edge_weight, torch.full((self.n_genes,), weight)]),
+            directed=self.directed,
+            symmetrised=self.symmetrised,
+        )
+
+    def degree(self) -> torch.Tensor:
+        """Weighted in-degree per node, shape ``(n_genes,)``."""
+        degree = torch.zeros(self.n_genes, dtype=self.edge_weight.dtype)
+        degree.index_add_(0, self.edge_index[1], self.edge_weight.abs())
+        return degree
+
+    @classmethod
+    def from_arrays(
+        cls,
+        gene_names: list[str],
+        edges: np.ndarray,
+        weights: np.ndarray,
+        directed: bool = False,
+        symmetrised: bool = False,
+    ) -> GeneGraph:
+        """Build from numpy arrays, as the loaders below will."""
+        return cls(
+            gene_names=list(gene_names),
+            edge_index=torch.as_tensor(edges, dtype=torch.long).reshape(2, -1),
+            edge_weight=torch.as_tensor(weights, dtype=torch.float32).reshape(-1),
+            directed=directed,
+            symmetrised=symmetrised,
+        )
+
+
+def load_string_graph(
+    path: str | Path,
+    gene_names: list[str] | None = None,
+    min_score: int = 700,
+    info_path: str | Path | None = None,
+    resolver: SymbolResolver | None = None,
+) -> GeneGraph:
+    """Load STRING as a :class:`GeneGraph`.
+
+    Args:
+        path: STRING protein links file for the organism.
+        gene_names: Restrict to these genes, in this order. None keeps every node.
+        min_score: Minimum combined score, on STRING's 0-1000 scale. 700 is STRING's own "high
+            confidence" cut; below it the graph gets dense enough that message passing smears
+            everything together.
+    """
+    links = Path(path)
+    if info_path is None:
+        # STRING ships the id-to-name table beside the links, under the same version.
+        guess = links.parent / links.name.replace("protein.links", "protein.info")
+        if not guess.exists():
+            raise FileNotFoundError(
+                f"no protein.info file beside {links}. STRING's links file names proteins by "
+                "Ensembl protein id, so the info table is needed to get symbols at all; pass "
+                "info_path explicitly."
+            )
+        info_path = guess
+
+    # Ensembl protein id -> STRING's preferred name, which is a gene symbol of STRING's vintage.
+    name_of: dict[str, str] = {}
+    with _open_maybe_gzip(info_path) as handle:
+        header = handle.readline()
+        if "preferred_name" not in header:
+            raise ValueError(
+                f"{info_path} does not look like a STRING protein.info file: its header is "
+                f"{header.strip()!r}"
+            )
+        for line in handle:
+            fields = line.rstrip("\n").split("\t")
+            if len(fields) >= 2:
+                name_of[fields[0]] = fields[1]
+    if not name_of:
+        raise ValueError(f"{info_path} held no protein names")
+
+    # Symbols STRING uses that the caller's gene axis does not have under that name are sent
+    # through the resolver, so a STRING-vintage name reaches the current gene it became. Guessing
+    # here would be worse than elsewhere: a wrong symbol becomes a wrong edge, which is invisible
+    # once the graph is built.
+    rename: dict[str, str] = {}
+    unresolved: set[str] = set()
+    if gene_names is not None:
+        available = set(gene_names)
+        missing = {n for n in name_of.values() if n not in available}
+        if missing and resolver is not None:
+            resolution = resolver.resolve(sorted(missing), available)
+            rename = dict(resolution.resolved)
+            unresolved = set(resolution.absent) | set(resolution.ambiguous)
+        else:
+            unresolved = missing
+
+    index_of = {gene: i for i, gene in enumerate(gene_names)} if gene_names is not None else {}
+    next_index = len(index_of)
+    rows: list[int] = []
+    cols: list[int] = []
+    scores: list[float] = []
+    kept_names: list[str] = list(gene_names) if gene_names is not None else []
+
+    def _row(protein: str) -> int | None:
+        """Row for a protein id, or None if it is not on the gene axis."""
+        nonlocal next_index
+        symbol = name_of.get(protein)
+        if symbol is None:
+            return None
+        symbol = rename.get(symbol, symbol)
+        row = index_of.get(symbol)
+        if row is None:
+            if gene_names is not None:
+                return None  # restricted to the caller's axis on purpose
+            row = index_of[symbol] = next_index
+            kept_names.append(symbol)
+            next_index += 1
+        return row
+
+    with _open_maybe_gzip(links) as handle:
+        header = handle.readline()
+        if "combined_score" not in header:
+            raise ValueError(
+                f"{links} does not look like a STRING protein.links file: its header is "
+                f"{header.strip()!r}"
+            )
+        for line in handle:
+            fields = line.split()
+            if len(fields) < 3:
+                continue
+            score = int(fields[2])
+            if score < min_score:
+                continue
+            left = _row(fields[0])
+            if left is None:
+                continue
+            right = _row(fields[1])
+            if right is None or right == left:
+                continue
+            rows.append(left)
+            cols.append(right)
+            scores.append(score)
+
+    if not rows:
+        raise ValueError(
+            f"no edges survived min_score={min_score} on the given gene axis. Either the axis and "
+            "STRING disagree about symbols, or the threshold is too high."
+        )
+
+    logger.info(
+        "STRING: %d edges at or above %d over %d genes; %d STRING symbols unresolved, "
+        "%d renamed through the resolver",
+        len(rows),
+        min_score,
+        len(kept_names),
+        len(unresolved),
+        len(rename),
+    )
+
+    # STRING's combined score runs to 1000. Rescaling to (0, 1] keeps the confidence ordering as
+    # message weights rather than discarding it at the threshold.
+    return GeneGraph.from_arrays(
+        gene_names=kept_names,
+        edges=np.asarray([rows, cols], dtype=np.int64),
+        weights=np.asarray(scores, dtype=np.float32) / 1000.0,
+        directed=False,
+        symmetrised=False,
+    )
+
+
+def load_collectri_graph(path: str | Path, gene_names: list[str] | None = None) -> GeneGraph:
+    """Load CollecTRI regulation as a directed, signed :class:`GeneGraph`."""
+    raise NotImplementedError(
+        "load_collectri_graph: pull CollecTRI (via decoupleR/omnipath), keep TF -> target edges "
+        "with their sign as the weight, and build a directed graph."
+    )

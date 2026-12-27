@@ -28,6 +28,11 @@ MODEL_KINDS = (
     "additive",
     "linear",
     "bilinear",
+    # Dhruva's residual form of each: the mean effect as an explicit unpenalised term, with the
+    # knowledge layer fitted on what is left. Not equivalent to the plain arm with an intercept,
+    # because a penalty shrinks the whole solution including the part reproducing the mean.
+    "residual_linear",
+    "residual_bilinear",
     "nearest_neighbour",
 )
 
@@ -74,6 +79,26 @@ def build_baseline(
             shrinkage=options.get("shrinkage", 0.0),
             fallback=options.get("fallback", "global"),
             clip_min=clip_min,
+            seed=seed,
+        )
+
+    if kind in ("residual_linear", "residual_bilinear"):
+        from geneflow.baselines.residual import ResidualBaseline, effect_by_target_gene
+
+        inner_kind = kind.removeprefix("residual_")
+        inner = build_baseline(
+            inner_kind,
+            # The inner arm reads its OWN block, so residual_linear and linear share a penalty
+            # setting rather than silently diverging. The residual block may override it.
+            {inner_kind: {**dict(options), **dict((cfg or {}).get(inner_kind, {}))}},
+            gene_features=gene_features,
+            similarity=similarity,
+            seed=seed,
+        )
+        return ResidualBaseline(
+            inner,
+            effect_by_target_gene,  # both inner arms key effect_for by gene symbol
+            per_line=bool(options.get("per_line", True)),
             seed=seed,
         )
 

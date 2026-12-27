@@ -87,6 +87,34 @@ def _split(
     return train, test
 
 
+def _training_folds(train: PopulationData, n_folds: int, seed: int) -> list[PopulationData]:
+    """``n_folds`` fits, each leaving out a different fifth of the TRAINING perturbations.
+
+    The held-out 236 are never folded -- they stay fixed, or the numbers stop being comparable with
+    everything measured before. What varies is which training genes the arm got to learn from, and
+    the spread across folds is the uncertainty on a score that has so far been reported from a
+    single fit. A margin of 0.002 with no spread beside it cannot be called a result.
+
+    Folding by perturbation rather than by cell: the fit's unit is the perturbation, so leaving out
+    cells would change the noise on each row without changing how many rows there are.
+    """
+    keys = sorted(train.perturbed, key=str)
+    assignment = np.random.default_rng(seed).permutation(len(keys)) % n_folds
+    folds: list[PopulationData] = []
+    for fold in range(n_folds):
+        kept = [key for key, slot in zip(keys, assignment, strict=True) if slot != fold]
+        folds.append(
+            PopulationData(
+                control=train.control,
+                perturbed={key: train.perturbed[key] for key in kept},
+                feature_names=list(train.feature_names),
+                control_batch=train.control_batch,
+                perturbed_batch=train.perturbed_batch,
+            )
+        )
+    return folds
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config")
@@ -97,6 +125,13 @@ def main() -> int:
     parser.add_argument("--max-cells-per-group", type=int, default=50)
     parser.add_argument("--n-cells", type=int, default=100)
     parser.add_argument("--top-k", type=int, default=100)
+    parser.add_argument(
+        "--folds",
+        type=int,
+        default=0,
+        help="refit this many times, each leaving out a different share of the TRAINING "
+        "perturbations, and report the spread. The held-out genes stay fixed.",
+    )
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
     configure_logging()
@@ -176,11 +211,7 @@ def main() -> int:
             f"\n######## {name}: {covered} of {len(test.perturbed)} scored genes covered ########"
         )
 
-        scored = score_arms(
-            train,
-            test,
-            score_line,
-            cfg={
+        arm_cfg = {
                 "bilinear": {"fallback": "bias"},
                 "linear": {"fallback": "global"},
                 # per_line is ESSENTIAL here and was wrong without it. Fitted across seven
@@ -190,7 +221,12 @@ def main() -> int:
                 # per-line variant uses the scored line's own mean, which is the comparison the
                 # five-context grid actually made.
                 "mean_effect": {"per_line": True},
-            },
+        }
+        scored = score_arms(
+            train,
+            test,
+            score_line,
+            cfg=arm_cfg,
             gene_features=features,
             kinds=tuple(args.kinds),
             target_genes=sorted(key.target_gene for key in test.perturbed),
@@ -201,6 +237,48 @@ def main() -> int:
         results[name] = {
             kind: dict(values) for kind, values in scored.items()  # type: ignore[union-attr]
         }
+
+        if args.folds > 1:
+            # Refit on each fold and report the spread. Printed as it goes, because the whole
+            # point is the uncertainty and a job killed on the last fold should still leave the
+            # earlier ones readable.
+            per_fold: dict[str, list[float]] = {}
+            for index, fold_train in enumerate(_training_folds(train, args.folds, seed=0)):
+                fold_scores = score_arms(
+                    fold_train,
+                    test,
+                    score_line,
+                    cfg=arm_cfg,
+                    gene_features=features,
+                    kinds=tuple(args.kinds),
+                    target_genes=sorted(key.target_gene for key in test.perturbed),
+                    n_cells=args.n_cells,
+                    top_k=args.top_k,
+                    seed=0,
+                )
+                for kind, values in fold_scores.items():  # type: ignore[union-attr]
+                    for metric, value in dict(values).items():
+                        per_fold.setdefault(f"{kind}.{metric}", []).append(float(value))
+                print(f"  fold {index + 1} of {args.folds} done")
+                del fold_scores, fold_train
+                gc.collect()
+
+            spread = {}
+            for metric, values in sorted(per_fold.items()):
+                array = np.asarray(values, dtype=np.float64)
+                spread[metric] = {
+                    "mean": float(array.mean()),
+                    "sd": float(array.std(ddof=1)) if array.size > 1 else 0.0,
+                    "min": float(array.min()),
+                    "max": float(array.max()),
+                    "n_folds": float(array.size),
+                }
+                if metric.endswith(("delta_pearson", "pert_discrimination")):
+                    print(
+                        f"  {metric:<42} {array.mean():.4f} +/- {array.std(ddof=1):.4f} "
+                        f"[{array.min():.4f}, {array.max():.4f}]"
+                    )
+            results[name]["_folds"] = spread  # type: ignore[assignment]
         results[name]["_meta"] = {
             "genes_covered": float(covered),
             "distinct_training_genes": float(len(train_genes)),

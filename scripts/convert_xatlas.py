@@ -47,14 +47,15 @@ def main() -> int:
     parser.add_argument("--files", type=int, default=None, help="limit files, for validation")
     parser.add_argument("--validate-only", action="store_true")
     parser.add_argument(
-        "--max-control-cells",
+        "--max-control-cells-per-batch",
         type=int,
-        default=20000,
+        default=200,
         help=(
-            "cap for the control group alone. Controls must NOT share the per-perturbation cap: "
-            "they are the reference every effect is measured against, and each file is one batch, "
-            "so a shared cap of 200 left 200 controls spread over 223 batches -- about one per "
-            "batch, which makes a within-batch effect impossible to compute"
+            "cap for control cells WITHIN EACH BATCH. Controls cannot share the per-perturbation "
+            "cap and cannot share a global one either: a within-batch effect needs controls in "
+            "its own batch, and a global cap fills greedily in file order. A shared cap of 200 "
+            "gave 200 controls over 223 batches; a global cap of 20,000 gave 109 of 109 batches "
+            "some controls but only 15 with ten or more"
         ),
     )
     parser.add_argument(
@@ -178,6 +179,13 @@ def main() -> int:
     # and keeping them all would cost 94 GB of cells no arm can use.
     # Through the shared reader: these files are keyed objects, and `set(json.loads(...))` on
     # one yields its three dictionary keys instead of 303 gene symbols, with no error.
+    # The reader applies ONE cap to every group, before this script can tell a control from a
+    # perturbation, so it must be loose enough not to bind on controls: the per-batch cap times
+    # more batches than any context has (HEK293T has the most, at 223). Setting it to
+    # max_cells_per_group is what made the first fix a no-op -- the loop below was correct and
+    # never saw the cells it was meant to keep.
+    reader_cap = max(args.max_cells_per_group, args.max_control_cells_per_batch * 400)
+
     target_list = read_gene_list(args.targets)
     wanted = set(target_list) if target_list else None
     control_label = max(control_labels, key=lambda k: control_labels[k])
@@ -205,7 +213,7 @@ def main() -> int:
         # this script's own per-group cap is applied. Set to max_cells_per_group it silently
         # capped controls at 200 as well, which is what made the first conversion useless -- the
         # fix to the loop below had no effect at all until this line changed too.
-        read=ReadSpec(max_cells_per_group=max(args.max_cells_per_group, args.max_control_cells)),
+        read=ReadSpec(max_cells_per_group=reader_cap),
         # One context per file set, so the default leave_one_line_out would leave nothing to
         # train on and DatasetSpec rejects it outright. The split is irrelevant to conversion --
         # nothing here is trained -- but the spec has to be valid to be constructed.
@@ -214,14 +222,14 @@ def main() -> int:
 
     kept_obs: list = []
     kept_x: list = []
-    seen: dict[str, int] = {}
+    seen: dict[tuple, int] = {}
     for obs, matrix in read_xatlas(
         chosen,
         spec,
         genes=genes,
         # Likewise: the per-group caps are applied below, where the control group can be told
         # apart from a perturbation. Capping here would apply one number to both.
-        max_cells_per_group=max(args.max_cells_per_group, args.max_control_cells),
+        max_cells_per_group=reader_cap,
         gene_metadata=metadata,
         obs_columns=["gene_target", "sample", "cell_barcode"],
     ):
@@ -233,15 +241,28 @@ def main() -> int:
         # The cap has to hold across files, not within one: each file is one batch, so a
         # per-file cap would silently keep `cap` cells from every batch instead of `cap` in all.
         keep = np.ones(len(obs), dtype=bool)
-        for row, target in enumerate(obs["gene_target"].to_numpy()):
-            # The control group gets its own, far larger cap. Sharing the perturbation cap is what
-            # produced 200 controls across 223 batches on the first run.
-            cap = args.max_control_cells if target == control_label else args.max_cells_per_group
-            used = seen.get(target, 0)
+        targets = obs["gene_target"].to_numpy()
+        samples = obs["sample"].to_numpy()
+        for row in range(len(obs)):
+            target = targets[row]
+            if target == control_label:
+                # Controls are capped PER BATCH, not globally. A global cap fills greedily in file
+                # order, so the first batches absorbed all 20,000 and 94 of 109 batches were left
+                # with too few controls to difference against -- the count read as fixed while the
+                # coverage was still broken. Raising a global cap cannot fix that; only a per-batch
+                # cap can, because what a within-batch effect needs is controls in ITS batch.
+                bucket = ("__control__", samples[row])
+                cap = args.max_control_cells_per_batch
+            else:
+                # Perturbations stay capped across the whole dataset: a perturbation's cells are
+                # not spread across batches the way controls must be.
+                bucket = ("__pert__", target)
+                cap = args.max_cells_per_group
+            used = seen.get(bucket, 0)
             if used >= cap:
                 keep[row] = False
             else:
-                seen[target] = used + 1
+                seen[bucket] = used + 1
         obs, matrix = obs.loc[keep], matrix[keep]
         if len(obs):
             kept_obs.append(obs)

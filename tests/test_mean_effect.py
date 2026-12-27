@@ -147,3 +147,41 @@ def test_it_is_registered_as_a_real_arm() -> None:
 
     assert "mean_effect" in BASELINE_KINDS
     assert build_baseline("mean_effect").name == "mean_effect"
+
+
+def test_the_floor_never_averages_a_held_out_effect() -> None:
+    """The floor must be fitted on training perturbations only, and fail loudly if that changes.
+
+    A mean that has seen the held-out perturbations would beat every informed model for an
+    entirely uninteresting reason, and the result would look exactly like the interesting one. The
+    check is arranged so the held-out effects are enormous and the training effects are small: if a
+    single held-out effect entered the average, the fitted mean could not stay near the training
+    scale.
+    """
+    from geneflow.evaluation.report import split_for_perturbations
+
+    data = _training()
+    line = data.cell_lines[0]
+    genes = sorted({key.target_gene for key in data.perturbed if key.cell_line == line})
+    held_out, kept = genes[:2], genes[2:]
+    assert kept, "fixture needs training perturbations left over"
+
+    train, test = split_for_perturbations(data, line, held_out)
+
+    # By construction: no held-out gene may appear on the training side at all.
+    assert {key.target_gene for key in train.perturbed}.isdisjoint(held_out)
+    assert {key.target_gene for key in test.perturbed} == set(held_out)
+
+    fitted = MeanEffectBaseline().fit(train)
+    expected = np.mean(
+        [train.mean_effect(key) for key in train.experiments], axis=0
+    )
+    np.testing.assert_allclose(fitted.effect_for(next(iter(test.perturbed))), expected, rtol=1e-5)
+
+    # And by consequence: fitting on the full data gives a DIFFERENT mean, so the two are
+    # distinguishable. If this ever stops holding, the split has stopped excluding anything.
+    leaky = MeanEffectBaseline().fit(data.subset(cell_lines=[line]))
+    assert not np.allclose(fitted._global, leaky._global), (
+        "fitting on train and on everything gave the same mean, so the split excluded nothing"
+    )
+

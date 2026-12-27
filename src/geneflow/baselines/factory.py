@@ -15,6 +15,7 @@ import numpy as np
 from geneflow.baselines.additive import AdditiveEffectBaseline, LinearEffectBaseline
 from geneflow.baselines.bilinear import BilinearPredictor
 from geneflow.baselines.control_mean import ControlMeanBaseline
+from geneflow.baselines.mean_effect import MeanEffectBaseline
 from geneflow.baselines.neighbour import GeneSimilarity, NearestPerturbationBaseline
 from geneflow.models.predictor import GeneFlowPredictor, PerturbationPredictor
 
@@ -22,6 +23,8 @@ from geneflow.models.predictor import GeneFlowPredictor, PerturbationPredictor
 MODEL_KINDS = (
     "geneflow",
     "control_mean",
+    # Between control_mean and additive: predicts an effect, but the same one for every gene.
+    "mean_effect",
     "additive",
     "linear",
     "bilinear",
@@ -61,6 +64,9 @@ def build_baseline(
 
     if kind == "control_mean":
         return ControlMeanBaseline(mode=options.get("mode", "cells"), seed=seed)
+
+    if kind == "mean_effect":
+        return MeanEffectBaseline(per_line=bool(options.get("per_line", False)), seed=seed)
 
     if kind == "additive":
         return AdditiveEffectBaseline(

@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import gc
 import json
 from pathlib import Path
 
@@ -204,6 +205,16 @@ def main() -> int:
             "genes_covered": float(covered),
             "distinct_training_genes": float(len(train_genes)),
         }
+
+        # Each layer's arms build predicted populations of 23,650 cells at the full 37,567-gene
+        # axis -- about 3.5 GiB apiece, three arms per layer -- and nothing dropped them between
+        # layers. A six-layer grid at 256 GB died after three. The scores are small dicts, so
+        # only the frames need to go, and the write below happens per layer rather than at the end
+        # so a later OOM cannot take the completed rows with it.
+        del scored, features
+        gc.collect()
+        if args.out:
+            Path(args.out).write_text(json.dumps(results, indent=2))
 
     if args.out:
         Path(args.out).write_text(json.dumps(results, indent=2))

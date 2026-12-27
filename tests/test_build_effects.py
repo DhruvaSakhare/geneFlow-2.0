@@ -1,0 +1,204 @@
+"""The streaming effect builder, checked against the obvious dense computation.
+
+The claim is that streaming a CSC matrix gene by gene produces exactly the quantity the ordinary
+path produces from cells held in memory. That is only worth anything if it is asserted against an
+independent dense implementation rather than described.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import h5py
+import numpy as np
+import pytest
+from scipy import sparse
+
+
+def _write_h5ad(path: Path, counts: np.ndarray, targets, batches, genes) -> None:
+    """A minimal CSC .h5ad with the obs columns the builder reads."""
+    csc = sparse.csc_matrix(counts)
+    with h5py.File(path, "w") as f:
+        X = f.create_group("X")
+        X.attrs["encoding-type"] = "csc_matrix"
+        X.attrs["shape"] = np.asarray(counts.shape)
+        X.create_dataset("data", data=csc.data.astype(np.float32))
+        X.create_dataset("indices", data=csc.indices.astype(np.int64))
+        X.create_dataset("indptr", data=csc.indptr.astype(np.int64))
+        var = f.create_group("var")
+        var.create_dataset("_index", data=np.asarray(genes, dtype="S16"))
+        obs = f.create_group("obs")
+        obs.create_dataset("_index", data=np.asarray([str(i) for i in range(len(targets))], "S8"))
+        obs.create_dataset("gene_target", data=np.asarray(targets, dtype="S24"))
+        obs.create_dataset("channel", data=np.asarray(batches, dtype="S24"))
+        obs.create_dataset("total_counts", data=counts.sum(axis=1).astype(np.float64))
+
+
+def _dense_effects(counts, targets, batches, genes, panel, control="non-targeting"):
+    """The same quantity computed the obvious way: normalise every cell, then average."""
+    totals = counts.sum(axis=1, keepdims=True).astype(np.float64)
+    totals[totals <= 0] = 1.0
+    normalised = np.log1p(counts * (1e4 / totals))
+    keep = [genes.index(g) for g in panel if g in genes]
+    normalised = normalised[:, keep]
+
+    targets = np.asarray(targets)
+    batches = np.asarray(batches)
+    out = {}
+    for target in sorted(set(targets) - {control}):
+        per_batch = []
+        for batch in sorted(set(batches)):
+            pert = normalised[(targets == target) & (batches == batch)]
+            ctrl = normalised[(targets == control) & (batches == batch)]
+            if len(pert) >= 2 and len(ctrl) >= 2:
+                per_batch.append(pert.mean(axis=0) - ctrl.mean(axis=0))
+        if per_batch:
+            out[target] = np.mean(per_batch, axis=0)
+    return out
+
+
+def _run(h5: Path, panel_path: Path, out: Path, *extra: str):
+    return subprocess.run(
+        [
+            sys.executable, "scripts/build_effects.py", str(h5),
+            "--panel", str(panel_path), "--out", str(out), *extra,
+        ],
+        capture_output=True, text=True, check=False,
+    )
+
+
+def test_streaming_effects_match_the_dense_computation(tmp_path: Path) -> None:
+    """Exact agreement, not approximate: the two paths compute the same thing or one is wrong."""
+    rng = np.random.default_rng(0)
+    genes = [f"G{i}" for i in range(8)]
+    panel = ["G1", "G3", "G5", "G7"]
+    n = 60
+    targets = ["non-targeting"] * 20 + ["AAA"] * 20 + ["BBB"] * 20
+    batches = [f"ch{i % 3}" for i in range(n)]
+    counts = rng.poisson(4.0, (n, len(genes))).astype(np.float32)
+
+    h5 = tmp_path / "a.h5ad"
+    _write_h5ad(h5, counts, targets, batches, genes)
+    panel_path = tmp_path / "panel.json"
+    panel_path.write_text(json.dumps(panel))
+    out = tmp_path / "effects.npz"
+
+    result = _run(h5, panel_path, out, "--batch-col", "channel")
+    assert result.returncode == 0, result.stderr[-2000:]
+
+    expected = _dense_effects(counts, targets, batches, genes, panel)
+    with np.load(out, allow_pickle=False) as got:
+        names = [str(t) for t in got["targets"]]
+        assert names == sorted(expected)
+        assert [str(g) for g in got["genes"]] == panel
+        for row, target in enumerate(names):
+            np.testing.assert_allclose(
+                got["effects"][row], expected[target], rtol=1e-5, atol=1e-6
+            )
+
+
+def test_log1p_is_applied_before_summing_not_after(tmp_path: Path) -> None:
+    """The one transformation order that would silently produce a plausible wrong answer."""
+    genes = ["G0", "G1"]
+    counts = np.array([[100.0, 1.0], [0.0, 1.0], [1.0, 1.0], [1.0, 1.0]], dtype=np.float32)
+    targets = ["AAA", "AAA", "non-targeting", "non-targeting"]
+    batches = ["ch0"] * 4
+
+    h5 = tmp_path / "b.h5ad"
+    _write_h5ad(h5, counts, targets, batches, genes)
+    panel_path = tmp_path / "panel.json"
+    panel_path.write_text(json.dumps(genes))
+    out = tmp_path / "e.npz"
+    assert _run(h5, panel_path, out, "--batch-col", "channel").returncode == 0
+
+    expected = _dense_effects(counts, targets, batches, genes, genes)
+    with np.load(out, allow_pickle=False) as got:
+        np.testing.assert_allclose(got["effects"][0], expected["AAA"], rtol=1e-5, atol=1e-6)
+
+    # And confirm the wrong order really would differ, so this test has teeth.
+    totals = counts.sum(axis=1, keepdims=True)
+    wrong = np.log1p(counts.mean(axis=0) * (1e4 / totals.mean()))
+    right = np.log1p(counts * (1e4 / totals)).mean(axis=0)
+    assert not np.allclose(wrong, right, rtol=1e-3)
+
+
+def test_a_csr_file_is_refused_rather_than_misread(tmp_path: Path) -> None:
+    """indptr means something different in csr, so reading one as csc would silently mix genes."""
+    h5 = tmp_path / "c.h5ad"
+    counts = np.ones((4, 3), dtype=np.float32)
+    _write_h5ad(h5, counts, ["AAA"] * 2 + ["non-targeting"] * 2, ["ch0"] * 4, ["G0", "G1", "G2"])
+    with h5py.File(h5, "a") as f:
+        f["X"].attrs["encoding-type"] = "csr_matrix"
+    panel_path = tmp_path / "p.json"
+    panel_path.write_text(json.dumps(["G0"]))
+
+    result = _run(h5, panel_path, tmp_path / "e.npz")
+    assert result.returncode != 0
+    assert "csc_matrix" in result.stdout + result.stderr
+
+
+def test_a_batch_without_controls_is_skipped_not_pooled(tmp_path: Path) -> None:
+    """Differencing against another batch's controls is the confound the whole pipeline avoids."""
+    genes = ["G0", "G1"]
+    counts = np.array(
+        [
+            [10.0, 1.0], [10.0, 1.0],  # AAA in ch0, which has controls
+            [50.0, 1.0], [50.0, 1.0],  # AAA in ch1, which has NONE
+            [1.0, 1.0], [1.0, 1.0],    # controls, ch0 only
+        ],
+        dtype=np.float32,
+    )
+    targets = ["AAA"] * 4 + ["non-targeting"] * 2
+    batches = ["ch0", "ch0", "ch1", "ch1", "ch0", "ch0"]
+
+    h5 = tmp_path / "d.h5ad"
+    _write_h5ad(h5, counts, targets, batches, genes)
+    panel_path = tmp_path / "p.json"
+    panel_path.write_text(json.dumps(genes))
+    out = tmp_path / "e.npz"
+    assert _run(h5, panel_path, out, "--batch-col", "channel").returncode == 0
+    with np.load(out, allow_pickle=False) as got:
+        assert int(got["n_batches"][0]) == 1, "ch1 has no controls and must not contribute"
+        assert int(got["n_cells"][0]) == 2, "only ch0's two AAA cells are behind the effect"
+
+
+def test_a_panel_sharing_no_gene_with_the_file_is_refused(tmp_path: Path) -> None:
+    """Returning an empty result would read as "this perturbation had no effect"."""
+    h5 = tmp_path / "e.h5ad"
+    _write_h5ad(
+        h5, np.ones((4, 2), np.float32), ["AAA"] * 2 + ["non-targeting"] * 2, ["ch0"] * 4,
+        ["G0", "G1"],
+    )
+    panel_path = tmp_path / "p.json"
+    panel_path.write_text(json.dumps(["NOPE1", "NOPE2"]))
+    result = _run(h5, panel_path, tmp_path / "o.npz")
+    assert result.returncode != 0
+    assert "none of the panel" in (result.stdout + result.stderr)
+
+
+@pytest.mark.parametrize("column", ["gene_target", "channel"])
+def test_categorical_and_plain_obs_columns_read_the_same(tmp_path: Path, column: str) -> None:
+    """Real files store obs categorically; the fixtures above store plain arrays.
+
+    If the reader handled only one form, every test here would pass and every real file would fail.
+    """
+    from scripts.build_effects import _categorical
+
+    values = ["a", "b", "a", "c"]
+    plain = tmp_path / "plain.h5"
+    with h5py.File(plain, "w") as f:
+        g = f.create_group("obs")
+        g.create_dataset(column, data=np.asarray(values, dtype="S8"))
+    with h5py.File(plain) as f:
+        assert list(_categorical(f["obs"], column)) == values
+
+    categorical = tmp_path / "cat.h5"
+    with h5py.File(categorical, "w") as f:
+        g = f.create_group("obs").create_group(column)
+        g.create_dataset("categories", data=np.asarray(["a", "b", "c"], dtype="S8"))
+        g.create_dataset("codes", data=np.asarray([0, 1, 0, 2], dtype=np.int32))
+    with h5py.File(categorical) as f:
+        assert list(_categorical(f["obs"], column)) == values

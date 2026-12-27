@@ -1,0 +1,207 @@
+#!/usr/bin/env python
+"""Per-perturbation effects from EVERY cell, by streaming the matrix instead of holding it.
+
+Dhruva asked for as many cells as possible, and the oracle calibration showed why: split-half
+reproducibility is 0.377 against a constant's 0.618, so the held-out target is noisier than the
+thing it is meant to distinguish between. At about 50 cells per perturbation the benchmark cannot
+resolve what the models are being asked to predict.
+
+Raising the loader's cap does not work. Memory there scales with cells times the FULL var width,
+because the panel is applied after reading -- 1.5 million KOLF2.1J cells at 37,567 genes is 225 GiB,
+which is exactly where three jobs died at a 224 GiB limit. Raising the cap raises the wrong number.
+
+The observation that makes the real fix cheap is that the closed-form arms never need the cells.
+They need one mean effect vector per perturbation. A mean accumulates in a streaming pass, so the
+memory can scale with *perturbations* rather than with cells:
+
+* The matrix is **CSC** -- one contiguous slice per gene -- so a 4,000-gene panel reads 4,000 column
+  slices and never touches the other 33,567. That is the whole reason this is affordable.
+* ``obs`` carries ``total_counts``, so library-size normalisation needs no full rows either.
+* ``log1p`` is applied per value before summing, not after. It is not linear, so accumulating raw
+  counts and transforming the total would compute a different quantity -- and one that would look
+  plausible. Zeros are left out of the sum entirely, which is exact, since ``log1p(0) == 0``.
+
+Effects are differenced within batch, matching the rest of the pipeline: per-batch perturbed mean
+minus that batch's control mean, averaged over the batches that carry both.
+
+    python scripts/build_effects.py atlas.h5ad --panel panel_4000.json --out effects.npz \
+        --target-col gene_target --batch-col channel --control-label non-targeting
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+import h5py
+import numpy as np
+
+from geneflow.utils.logging import configure_logging, get_logger
+
+logger = get_logger("build_effects")
+
+
+def _categorical(group: h5py.Group, name: str) -> np.ndarray:
+    """One obs column as strings, whether it is stored categorically or as a plain array."""
+    node = group[name]
+    if isinstance(node, h5py.Group) and "categories" in node:
+        categories = np.asarray(
+            [c.decode() if isinstance(c, bytes) else str(c) for c in node["categories"][:]]
+        )
+        return categories[np.asarray(node["codes"][:])]
+    values = np.asarray(node[:])
+    if values.dtype.kind in "SO":
+        return np.asarray([v.decode() if isinstance(v, bytes) else str(v) for v in values])
+    return values.astype(str)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("h5ad")
+    parser.add_argument("--panel", required=True, help="JSON list of gene symbols to keep")
+    parser.add_argument("--out", required=True)
+    parser.add_argument("--target-col", default="gene_target")
+    parser.add_argument("--batch-col", default=None, help="omit for a pooled difference")
+    parser.add_argument("--control-label", default="non-targeting")
+    parser.add_argument("--total-counts-col", default="total_counts")
+    parser.add_argument("--target-sum", type=float, default=1e4)
+    parser.add_argument("--min-cells", type=int, default=2)
+    args = parser.parse_args()
+    configure_logging()
+
+    panel = json.loads(Path(args.panel).read_text())
+    if isinstance(panel, dict):
+        panel = list(panel.get("genes", panel))
+    panel = [str(g) for g in panel]
+
+    with h5py.File(args.h5ad, "r") as handle:
+        var = _categorical(handle["var"], "_index")
+        obs = handle["obs"]
+        targets = _categorical(obs, args.target_col)
+        batches = (
+            _categorical(obs, args.batch_col)
+            if args.batch_col
+            else np.zeros(len(targets), dtype="<U1")
+        )
+        totals = np.asarray(obs[args.total_counts_col][:], dtype=np.float64)
+        if totals.ndim != 1 or totals.shape[0] != targets.shape[0]:
+            raise SystemExit(
+                f"{args.total_counts_col} has shape {totals.shape} for {targets.shape[0]} cells"
+            )
+        totals[totals <= 0] = 1.0  # a cell with no counts contributes zeros, not a division error
+
+        position = {gene: i for i, gene in enumerate(var)}
+        columns = [(gene, position[gene]) for gene in panel if gene in position]
+        if not columns:
+            raise SystemExit("none of the panel's genes are in this file's var")
+        logger.info("panel: %d of %d genes present in var", len(columns), len(panel))
+
+        # One group per (target, batch). Only occupied pairs get an id, so the arrays scale with
+        # what the data actually contains rather than with the product of the two axes.
+        # Factorise each axis and combine the codes numerically. Joining the two strings with a
+        # separator does not work: numpy's fixed-width strings treat a trailing NUL as padding and
+        # strip it, so "AAA\x00ch0" comes back as "AAAch0" and the pair can no longer be taken
+        # apart -- and any printable separator can appear inside a real gene or batch name.
+        target_names, target_codes = np.unique(targets, return_inverse=True)
+        batch_names, batch_codes = np.unique(batches, return_inverse=True)
+        combined = target_codes.astype(np.int64) * len(batch_names) + batch_codes
+        present, group_of = np.unique(combined, return_inverse=True)
+        n_groups = len(present)
+        group_target = target_names[present // len(batch_names)]
+        group_batch = batch_names[present % len(batch_names)]
+        counts = np.bincount(group_of, minlength=n_groups).astype(np.float64)
+        logger.info(
+            "%d cells, %d distinct (target, batch) groups, %d targets, %d batches",
+            len(targets),
+            n_groups,
+            len(np.unique(targets)),
+            len(np.unique(batches)),
+        )
+
+        scale = args.target_sum / totals  # per cell, applied before log1p
+
+        X = handle["X"]
+        if dict(X.attrs).get("encoding-type") != "csc_matrix":
+            raise SystemExit(
+                f"X is {dict(X.attrs).get('encoding-type')!r}; this reader needs csc_matrix, "
+                "where each gene is one contiguous slice. A csr file would have to be read by "
+                "cell blocks instead, which is a different function rather than a flag."
+            )
+        indptr = np.asarray(X["indptr"][:])
+        data, indices = X["data"], X["indices"]
+
+        sums = np.zeros((n_groups, len(columns)), dtype=np.float64)
+        for out_col, (_, var_col) in enumerate(columns):
+            start, stop = int(indptr[var_col]), int(indptr[var_col + 1])
+            if stop <= start:
+                continue
+            rows = np.asarray(indices[start:stop])
+            values = np.asarray(data[start:stop], dtype=np.float64)
+            # log1p per value, before any summing. Doing it after would compute a different
+            # quantity that would still look like an expression level.
+            transformed = np.log1p(values * scale[rows])
+            sums[:, out_col] = np.bincount(
+                group_of[rows], weights=transformed, minlength=n_groups
+            )
+            if out_col % 500 == 0:
+                logger.info("  %d of %d panel genes", out_col, len(columns))
+
+    means = sums / np.maximum(counts, 1.0)[:, None]
+
+    # Effects, differenced within batch: a batch with perturbed cells but no controls is skipped
+    # rather than differenced against a pooled control mean, which is the confound this avoids.
+    is_control = group_target == args.control_label
+    control_by_batch = {
+        batch: means[i]
+        for i, batch in enumerate(group_batch)
+        if is_control[i] and counts[i] >= args.min_cells
+    }
+    logger.info(
+        "controls in %d of %d batches", len(control_by_batch), len(np.unique(group_batch))
+    )
+
+    effects: dict[str, np.ndarray] = {}
+    cells_behind: dict[str, int] = {}
+    batches_behind: dict[str, int] = {}
+    for target in sorted(set(group_target) - {args.control_label}):
+        rows = np.flatnonzero((group_target == target) & (counts >= args.min_cells))
+        usable = [i for i in rows if group_batch[i] in control_by_batch]
+        if not usable:
+            continue
+        effects[target] = np.mean(
+            [means[i] - control_by_batch[group_batch[i]] for i in usable], axis=0
+        ).astype(np.float32)
+        cells_behind[target] = int(counts[usable].sum())
+        batches_behind[target] = len(usable)
+
+    if not effects:
+        raise SystemExit("no target had a batch carrying both its cells and controls")
+
+    names = sorted(effects)
+    behind = np.asarray([cells_behind[t] for t in names])
+    print(f"\n{len(names)} targets with effects")
+    print(
+        f"cells behind each effect: median {int(np.median(behind))}, "
+        f"min {behind.min()}, max {behind.max()}, {int(behind.sum())} used in total"
+    )
+    per_batch = np.asarray([batches_behind[t] for t in names])
+    print(
+        f"batches behind each effect: median {int(np.median(per_batch))}, "
+        f"min {per_batch.min()}, max {per_batch.max()}"
+    )
+
+    np.savez_compressed(
+        args.out,
+        effects=np.stack([effects[t] for t in names]),
+        targets=np.asarray(names),
+        genes=np.asarray([gene for gene, _ in columns]),
+        n_cells=behind,
+        n_batches=per_batch,
+    )
+    logger.info("wrote %s", args.out)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

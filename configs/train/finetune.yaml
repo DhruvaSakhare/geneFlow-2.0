@@ -1,0 +1,115 @@
+# Stage two: fine-tune on KOLF2.1J over a subset of its perturbations, predict the rest.
+#
+#   cluster:  sh scripts/hpc/submit.sh finetune --pretrained /work3/$USER/geneflow2/checkpoints/pretrain/best.pt
+#   local:    geneflow finetune --config configs/train/finetune.yaml --pretrained <ckpt> --device cpu
+#
+# Units: z-scored against same-batch NTCs. Stage one was log1p counts. The two never meet in one
+# gradient step — this job loads kolf21j and nothing else — so geneflow.training.stages.stage_units
+# resolves a single unit family and train.allow_mixed_units is not needed on this path. The joint
+# config (configs/data/joint.yaml) still requires that flag, as it should: stacking the two into
+# one population is a different and stronger claim.
+#
+# Split: on perturbations, never on cells. KOLF2.1J is one iPSC line, so leave-one-line-out has
+# nothing to hold out; cells of the same knockdown landing on both sides would mean the model has
+# seen the answer. The held-out side is what the thesis predicts and appears in neither loader.
+
+defaults:
+  - ../data/kolf21j_atlas.yaml
+  - ../model/geneflow_two_stage.yaml
+
+train:
+  batch_size: 512
+  max_epochs: 50                 # one line, pretrained start: far fewer epochs than stage one
+  patience: 8
+  lr: 1.0e-5                     # see stages.finetune.lr
+  weight_decay: 1.0e-4
+  optimizer: adamw
+  scheduler: cosine
+  warmup_steps: 200              # short warmup: the weights are already in a good region
+  min_lr_ratio: 0.05
+  grad_clip: 1.0
+  device: cuda
+  num_workers: 8
+  checkpoint_dir: checkpoints
+  # One context, so there is nothing to balance across lines.
+  balance_cell_lines: false
+  # flow_loss, not energy_distance. Job 31143935 showed energy_distance selecting the LEAST
+  # trained checkpoint at every data size: across 1, 2 and 3 donors it picked epoch 0 and early
+  # stopping then fired at epoch 5 of 12. On the same held-out line the actual objective was
+  # improving the whole time (1 donor 1.970 -> 0.893, 2 donors 0.672 -> 0.227, 3 donors 0.248 ->
+  # 0.132) while energy_distance and mmd both ROSE. A barely-trained model predicts close to
+  # control, and an unnormalised distributional distance rewards that: any directional error costs
+  # more than not moving the cells at all. It is the same trap the additive baseline falls into —
+  # best correlation, chance discrimination. Selecting on it produced timid checkpoints.
+  #
+  # energy_distance was chosen because it needs no bandwidth and so compares across log1p and
+  # z-scored units. That reason lapsed when both stages were settled on log1p, and it was never
+  # worth selecting the wrong checkpoint for.
+  monitor: flow_loss
+  min_delta: 0.0
+  checkpoint_every_steps: 500
+  max_val_experiments: 64
+
+  # DEFAULT: full fine-tuning at a low learning rate.
+  #
+  # The alternative, freezing the conditioning encoders so only the velocity field adapts, is
+  # kept as an ablation arm (`freeze: conditioning`) rather than the default, because the latent
+  # geometry changes between the stages: stage one transports log1p counts, stage two z-scored
+  # values. Frozen conditioning encoders would keep describing genes in the old geometry while
+  # the field is asked to transport in the new one. Full fine-tuning adapts both together, and
+  # 1e-5 — a tenth of the pretraining rate — is what keeps it from washing the pretrained
+  # transport away in the first few hundred steps.
+  freeze: none                   # none | conditioning | field
+
+split:
+  strategy: held_out_perturbation
+  val_fraction: 0.1
+  test_fraction: 0.1
+  n_folds: 5
+  seed: 0
+
+stages:
+  finetune:
+    datasets: [kolf21j]
+    cell_line: KOLF2.1J
+    checkpoint_dir: checkpoints/finetune
+    # Stage one's selected checkpoint. Overridden by --pretrained / PRETRAINED on the cluster.
+    pretrained: checkpoints/pretrain/best.pt
+    lr: 1.0e-5
+    max_epochs: 50
+    patience: 8
+    warmup_steps: 200
+    freeze: none
+    balance_cell_lines: false
+
+    # Which perturbations this stage sees, and which it predicts. Both are read from the file
+    # scripts/deg_filter.py writes, not pasted here: they are derived numbers, and a copy in YAML
+    # would fork the record. See docs/kolf_degs.md for how the floor was calibrated.
+    #
+    #   perturbations           1,823 of the atlas's 11,687, the ones clearing |dlog1p| >= 0.20.
+    #                           That floor is where fake perturbations carved out of the controls
+    #                           fall silent; the paper's own 1,332 sits between floors 0.21 and
+    #                           0.22, which is independent agreement, not a coincidence.
+    #   held_out_perturbations  303 of those 1,823 that NONE of the seven pretraining lines
+    #                           perturbs. Named rather than drawn at random on purpose: a random
+    #                           tenth would mostly be genes the pretraining already saw perturbed
+    #                           in another line, and predicting those is a much weaker claim than
+    #                           the one this project makes. test_fraction is unused as a result.
+    #
+    # 1,520 genes are left to fine-tune on, of which val_fraction takes 152 for selection.
+    perturbations: /work3/s225191/geneflow2/data/kolf_usable_perturbations.json
+    held_out_perturbations: /work3/s225191/geneflow2/data/kolf_novel_perturbations.json
+    val_fraction: 0.1
+    test_fraction: 0.1
+    seed: 0
+
+eval:
+  metrics: [population_wasserstein, delta_correlation, differential_expression_overlap, perturbation_discrimination]
+  top_k_de: 100
+  ablate_conditioning: false
+
+logging:
+  level: INFO
+  wandb:
+    enabled: false
+    project: geneflow

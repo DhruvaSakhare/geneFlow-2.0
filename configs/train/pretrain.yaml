@@ -1,0 +1,88 @@
+# Stage one of the two-stage regime: pretrain on the seven public CRISPRi lines.
+#
+#   local smoke test:  geneflow pretrain --config configs/train/pretrain.yaml --device cpu
+#   cluster:           sh scripts/hpc/submit.sh pretrain --held-out-line HepG2
+#
+# Units: log1p counts throughout. This stage loads perturb_seq and nothing else, so
+# geneflow.training.stages.stage_units resolves one unit family and train.allow_mixed_units is
+# never consulted. The atlas arrives in stage two, in a separate job with separate gradients.
+#
+# Selection is leave-one-line-out: the monitored metric is measured on a cell line the gradient
+# never saw, because transfer to a new context is the quantity of interest and a loss computed
+# within a seen line does not track it.
+
+defaults:
+  - ../data/perturb_seq.yaml
+  - ../model/geneflow_two_stage.yaml
+
+train:
+  # Shared defaults; stage sections below override what differs.
+  batch_size: 512
+  max_epochs: 200
+  patience: 20
+  lr: 1.0e-4
+  weight_decay: 1.0e-4
+  optimizer: adamw               # decoupled decay, which is what a LayerNorm residual stack wants
+  scheduler: cosine
+  warmup_steps: 1000
+  min_lr_ratio: 0.05
+  grad_clip: 1.0
+  device: cuda
+  num_workers: 8
+  checkpoint_dir: checkpoints
+  balance_cell_lines: true       # K562 at 2,161 perturbations against HepG2 at 255
+
+  # Selection metric. The population energy distance, not the flow loss: a field can fit the
+  # velocities and still transport the population to the wrong place, and the energy distance
+  # needs no kernel bandwidth, so the same setting works for log1p counts here and z-scored
+  # values in stage two.
+  # flow_loss, not energy_distance. Job 31143935 showed energy_distance selecting the LEAST
+  # trained checkpoint at every data size: across 1, 2 and 3 donors it picked epoch 0 and early
+  # stopping then fired at epoch 5 of 12. On the same held-out line the actual objective was
+  # improving the whole time (1 donor 1.970 -> 0.893, 2 donors 0.672 -> 0.227, 3 donors 0.248 ->
+  # 0.132) while energy_distance and mmd both ROSE. A barely-trained model predicts close to
+  # control, and an unnormalised distributional distance rewards that: any directional error costs
+  # more than not moving the cells at all. It is the same trap the additive baseline falls into —
+  # best correlation, chance discrimination. Selecting on it produced timid checkpoints.
+  #
+  # energy_distance was chosen because it needs no bandwidth and so compares across log1p and
+  # z-scored units. That reason lapsed when both stages were settled on log1p, and it was never
+  # worth selecting the wrong checkpoint for.
+  monitor: flow_loss
+  min_delta: 0.0
+
+  # Wall-time insurance. gpua100 jobs are capped at 72 h; an epoch over seven lines is long
+  # enough that epoch-boundary checkpoints alone can lose hours.
+  checkpoint_every_steps: 1000
+  # Integrating the field over every validation experiment costs more than the epoch before it.
+  max_val_experiments: 64
+
+  # Full training here by definition; the freeze policy is a stage-two choice.
+  freeze: none
+
+split:
+  strategy: leave_one_line_out
+  n_val_lines: 1
+  held_out_line: HepG2           # overridden per fold by --held-out-line
+  seed: 0
+
+stages:
+  pretrain:
+    datasets: [perturb_seq]      # one unit family per stage; see the note at the top
+    cell_lines: [K562, HEK293T, HCT116, Jurkat, RPE1, H1, HepG2]
+    checkpoint_dir: checkpoints/pretrain
+    lr: 1.0e-4
+    max_epochs: 200
+    patience: 20
+    freeze: none
+
+eval:
+  metrics: [population_wasserstein, delta_correlation, differential_expression_overlap, perturbation_discrimination]
+  top_k_de: 100
+  ablate_conditioning: false
+
+logging:
+  level: INFO
+  wandb:
+    enabled: false
+    project: geneflow

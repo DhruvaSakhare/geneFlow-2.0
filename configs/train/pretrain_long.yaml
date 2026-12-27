@@ -1,0 +1,112 @@
+# Stage one with a budget that lets it converge, the one change the curve actually justified.
+#
+#   sh scripts/hpc/submit.sh pretrain --config configs/train/pretrain_long.yaml
+#
+# WHY THIS EXISTS. Job 31144377's curve ran every point for its full 12 epochs and every point was
+# still improving at the last one: validation flow loss 1.970 -> 0.598 at one donor, 0.672 ->
+# 0.162 at two, 0.248 -> 0.077 at three. Nothing had converged, so the curve is a lower bound and
+# the flattening between two and three donors may be the epoch ceiling rather than the data.
+# 30 epochs with patience 8 is the cheapest way to find out which.
+#
+# WHY NOT MORE DONORS. The obvious other change is more training contexts, and it is not available
+# here: the five public contexts become three training donors once leave-one-line-out takes one
+# for test and one for validation. Five training donors needs the X-Atlas lines (HCT116,
+# HEK293T), and configs/data/two_stage.yaml excludes those on purpose because their read cost is
+# unmeasured — 3.4M and 4.5M cells across 109 and 223 single-row-group parquet files. That is a
+# measurement to make deliberately, not a thing to bolt onto a training run.
+#
+# THE BASIS IS REUSED, not refitted: basis_5ctx, the same 4,000 genes every other number in this
+# project was measured over. A new basis would be defensible on its own and would make this run
+# incomparable with the curve, the 303 and the baselines all at once.
+
+# Stage one on the real cluster files: the first pretrain that reads actual data.
+#
+#   sh scripts/hpc/submit.sh pretrain --config configs/train/pretrain_real.yaml --held-out-line RPE1
+#
+# How this differs from configs/train/pretrain.yaml, and why both exist:
+#
+#   pretrain.yaml       the regime as designed — seven public CRISPRi lines, 200 epochs. Its data
+#                       layer (configs/data/perturb_seq.yaml) names seven files that the cluster
+#                       does not have under those names: the seven lines live across four
+#                       datasets in three formats (Replogle h5ad, GSE264667 ENSEMBL-indexed h5ad,
+#                       X-Atlas/Orion parquet). Running it needs all four harmonised onto one
+#                       axis, which is the next piece of work, not this one.
+#   this file           two real contexts, few epochs, a run that finishes. It exists to prove the
+#                       chain on real files — out-of-core read, shared panel, cached basis,
+#                       conditioning, checkpoint, fine-tune resume — before anything is scaled.
+#
+# Its numbers are not results. Two Replogle contexts and 12 epochs do not support a claim about
+# transfer; the held-out metric here is a smoke signal, read as "did this learn anything at all".
+
+defaults:
+  - ../data/two_stage.yaml
+  - ../model/geneflow_two_stage.yaml
+
+train:
+  batch_size: 512
+  max_epochs: 30
+  patience: 8
+  lr: 1.0e-4
+  weight_decay: 1.0e-4
+  optimizer: adamw
+  scheduler: cosine
+  warmup_steps: 200              # 1,000 would be most of this run
+  min_lr_ratio: 0.05
+  grad_clip: 1.0
+  device: cuda
+  num_workers: 4
+  checkpoint_dir: /work3/s225191/geneflow2/checkpoints
+  balance_cell_lines: true
+  # flow_loss, not energy_distance. Job 31143935 showed energy_distance selecting the LEAST
+  # trained checkpoint at every data size: across 1, 2 and 3 donors it picked epoch 0 and early
+  # stopping then fired at epoch 5 of 12. On the same held-out line the actual objective was
+  # improving the whole time (1 donor 1.970 -> 0.893, 2 donors 0.672 -> 0.227, 3 donors 0.248 ->
+  # 0.132) while energy_distance and mmd both ROSE. A barely-trained model predicts close to
+  # control, and an unnormalised distributional distance rewards that: any directional error costs
+  # more than not moving the cells at all. It is the same trap the additive baseline falls into —
+  # best correlation, chance discrimination. Selecting on it produced timid checkpoints.
+  #
+  # energy_distance was chosen because it needs no bandwidth and so compares across log1p and
+  # z-scored units. That reason lapsed when both stages were settled on log1p, and it was never
+  # worth selecting the wrong checkpoint for.
+  monitor: flow_loss
+  min_delta: 0.0
+  checkpoint_every_steps: 500
+  max_val_experiments: 32
+
+split:
+  strategy: leave_one_line_out
+  n_val_lines: 1
+  held_out_line: RPE1
+  seed: 0
+
+stages:
+  pretrain:
+    # Two datasets, four real contexts. The atlas is declared in the data layer too, for its
+    # gene axis only, and is trained on in stage two alone.
+    #
+    # Four, not two, because leave-one-line-out needs three roles: something to train on,
+    # something to select on, and something held out. With only K562_essential and RPE1 the
+    # splitter refuses outright — "1 validation lines leaves nothing to train on from 2 lines" —
+    # and it is right to: the alternative is selecting on the line you are about to report, which
+    # is not a held-out number at all. GSE264667 supplies the other two contexts and is the
+    # cheapest real file on the cluster (HepG2 at 145,473 cells).
+    datasets: [replogle_pair, gse264667, vcc2025]
+    cell_lines: [K562_essential, HepG2, Jurkat, H1, RPE1]
+    checkpoint_dir: /work3/s225191/geneflow2/checkpoints/pretrain_long
+    lr: 1.0e-4
+    max_epochs: 30
+    patience: 8
+    warmup_steps: 200
+    freeze: none
+
+eval:
+  metrics: [population_wasserstein, delta_correlation, differential_expression_overlap, perturbation_discrimination]
+  top_k_de: 100
+  ablate_conditioning: false
+
+logging:
+  level: INFO
+  wandb:
+    enabled: false
+    project: geneflow

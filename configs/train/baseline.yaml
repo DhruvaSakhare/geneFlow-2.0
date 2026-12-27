@@ -1,0 +1,34 @@
+# A baseline run: the same data, the same split and the same evaluation as
+# configs/train/default.yaml, with the model swapped out.
+#
+#   geneflow evaluate --config configs/train/baseline.yaml --model-kind additive \
+#       --held-out-line HepG2
+#
+# geneflow_base.yaml is still included, so the latent-space and conditioning blocks are present
+# and a diff against a geneFlow run shows only `model.kind`. The baselines themselves work in
+# expression space and read none of it — they need no encoder, and handing the floor an
+# encoder's reconstruction error would flatter the model above it.
+defaults:
+  - ../data/perturb_seq.yaml
+  - ../model/geneflow_base.yaml
+  - ../model/baselines.yaml
+
+train:
+  # Nothing here is trained with gradients. Kept so that a baseline run and a model run can be
+  # diffed line by line, and so a sweep script can read the same keys for both.
+  device: cpu
+  checkpoint_dir: checkpoints/baselines
+
+split:
+  strategy: leave_one_line_out
+  n_val_lines: 1
+  held_out_line: HepG2
+  seed: 0
+
+eval:
+  metrics: [population_wasserstein, delta_correlation, differential_expression_overlap, perturbation_discrimination]
+  top_k_de: 100
+  ablate_conditioning: false     # there is no conditioning to ablate
+  # cell-eval2 skips cell-level checks below 50 cells per perturbation, and how many control
+  # cells we transport is our own choice, so ask for more than the floor.
+  n_cells_per_perturbation: 200

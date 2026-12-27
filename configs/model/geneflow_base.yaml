@@ -1,10 +1,39 @@
 model:
-  encoder:
-    name: uce                    # uce | se600m
-    latent_dim: 1280
-    checkpoint: null             # local path to the foundation-model weights
-    protein_embeddings: null
+  # What to train and evaluate. `geneflow` is the model; the rest are the baselines in
+  # `geneflow.baselines`, selected here so a floor run differs from a model run only in this
+  # line. See configs/model/baselines.yaml for their settings.
+  kind: geneflow                 # geneflow | control_mean | additive | linear | nearest_neighbour
 
+  # ---------------------------------------------------------------------------
+  # Latent space. Three options, same flow, same conditioning, same folds, so the
+  # comparison between them is the first experiment. Switch with `kind`.
+  # ---------------------------------------------------------------------------
+  latent_space:
+    kind: pca                    # pca | foundation | vae
+
+    pca:
+      latent_dim: 128
+      whiten: true               # the flow loss is isotropic; without this PC1 dominates
+      fit_on: train_lines_only   # never the held-out context
+
+    foundation:
+      name: uce                  # uce | se600m
+      latent_dim: 1280
+      checkpoint: null           # local path to the foundation-model weights
+      protein_embeddings: null
+
+    vae:
+      latent_dim: 128
+      hidden_dims: [1024, 512]
+      likelihood: nb
+      dropout: 0.1
+      beta: 1.0                  # < 1 keeps more in the latent space for the flow to move through
+      epochs: 100
+      batch_size: 512
+      lr: 1.0e-3
+      fit_on: train_lines_only
+
+  # Only needed for the foundation latent space: PCA and the VAE invert themselves.
   decoder:
     hidden_dims: [1024, 1024]
     likelihood: nb               # nb | gaussian
@@ -12,11 +41,15 @@ model:
     n_genes: 4000
 
   velocity_field:
+    conditioning: cross_attention  # cross_attention | film
     width: 1024
     depth: 6
     time_dim: 128
     dropout: 0.0
     condition_on_source: true
+    # cross_attention only
+    token_dim: 256
+    n_heads: 8
 
   flow:
     sigma: 0.0                   # width of the probability path around the interpolant
@@ -28,7 +61,7 @@ model:
     method: midpoint             # euler | midpoint
 
 conditioning:
-  append_coverage: true
+  append_coverage: true          # used by the flat/FiLM path; cross-attention masks instead
   standardise: true
   sources:
     cell_embedding:
@@ -38,11 +71,25 @@ conditioning:
       enabled: true
       method: ulm                # decoupleR method over CollecTRI
       network: collectri
-    string:
-      enabled: true
-      dim: 128
+    # The interactome twice, which is the experiment: frozen vectors against message passing.
+    space:
+      enabled: true              # STRING's own protein embeddings (network + sequence), frozen
+      dim: 128                   # must match the released width; load() checks the file
+      embeddings: null           # .npz / .pt / text table of gene -> vector
+      aliases: null              # STRING protein.aliases table, if the file is keyed by protein id
+      # Null embeddings means the layer is still tokenized at `dim` and masked on every row
+      # (ConditioningAssembler.fit(require_assets=False)); with require_assets left at its
+      # default, fit raises instead, so a "with STRING" arm cannot quietly run on zeros.
+    gnn:
+      enabled: true              # GNN over the STRING graph, trained with the flow matching loss
+      graph: string              # string | collectri
+      links: null
       min_score: 700
-      method: node2vec
+      embedding_dim: 128
+      hidden_dim: 128
+      out_dim: 128
+      n_layers: 2                # two hops is already a wide STRING neighbourhood
+      dropout: 0.1
     go:
       enabled: true
       dim: 64
@@ -56,3 +103,43 @@ conditioning:
       enabled: true
       dim: 960
       embeddings: null
+    # The source paper behind each dataset: one LLM text embedding of the publication that
+    # produced the data, attached to every cell line that dataset contributed. Protocol-level
+    # context (CRISPRi system, MOI, day of harvest, depth, batch structure) that the count
+    # matrix does not carry. Only as many distinct values as there are papers, so under
+    # leave-one-cell-line-out it is close to a held-out-context indicator: keep it ablatable and
+    # report its contribution conservatively.
+    paper:
+      enabled: true
+      manifest: data/papers/manifest.yaml
+      embedder: hashing          # hashing | sentence_transformers | voyage
+      model: null                # model id for the backends that take one
+      dim: 256                   # must match the backend's width; also the width used when no
+                                 # paper text has been collected yet and every token is masked
+      cache_dir: data/cache/paper_embeddings
+      sections: [context, design, perturbation, readout]  # null embeds every section
+      chunk_chars: 4000
+      chunk_overlap: 400
+      fallback: mask             # mask | corpus_mean
+
+# ---------------------------------------------------------------------------
+# Ablation. The plan is: train the full model on every fold first, then remove one
+# layer at a time and RETRAIN on the same data, same folds, same seeds. Masking a
+# token at evaluation time is only a screen for ordering the sweep — it feeds the
+# model an input it never saw, so part of any drop is distribution shift rather
+# than lost information. Attention weights say where the model looked, not how much
+# the answer depended on it; they are a hint, never the reported contribution.
+#
+#   geneflow ablate --config configs/train/default.yaml      # writes the plan
+#   sh scripts/ablate.sh                                      # submits it
+#
+# Eight layers x seven folds, plus the full model, is 63 training jobs. Check
+# `geneflow ablate --dry-run` before submitting.
+# ---------------------------------------------------------------------------
+ablation:
+  enabled: true
+  mode: leave_one_out            # leave_one_out | add_one_in | both
+  seed: 0                        # fold f uses seed + f, shared across every layer set
+  layers: [cell_embedding, tf_activity, space, gnn, go, depmap, esmc, paper]
+  primary_metric: delta_correlation
+  report_attention: true         # recorded as a screen, reported separately from the table

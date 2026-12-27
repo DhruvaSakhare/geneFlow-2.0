@@ -17,7 +17,29 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 
+from geneflow.conditioning.tokens import ConditioningTokens
 from geneflow.models.velocity_field import VelocityField
+
+
+def flow_matching_loss(
+    predicted: torch.Tensor,
+    target: torch.Tensor,
+    weights: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Mean squared error between predicted and target velocities.
+
+    Args:
+        predicted: Shape ``(batch, latent_dim)``.
+        target: Same shape.
+        weights: Optional per-sample weights, shape ``(batch,)``. Used to up-weight the
+            under-represented cell lines (HepG2 at 255 perturbations against K562 at 2,161).
+    """
+    per_sample = torch.mean((predicted - target) ** 2, dim=-1)
+    if weights is None:
+        return per_sample.mean()
+    if weights.shape[0] != per_sample.shape[0]:
+        raise ValueError("weights must have one entry per sample")
+    return (per_sample * weights).sum() / weights.sum()
 
 
 @dataclass
@@ -107,14 +129,22 @@ class ConditionalFlowMatcher(nn.Module):
         self,
         z_0: torch.Tensor,
         z_1: torch.Tensor,
-        cond: torch.Tensor,
+        cond: torch.Tensor | ConditioningTokens,
+        weights: torch.Tensor | None = None,
     ) -> FlowMatchingOutput:
         """One training step's loss.
 
         Args:
             z_0: Control cells, shape ``(batch, latent_dim)``.
-            z_1: Perturbed cells, shape ``(batch, latent_dim)``. Not paired with ``z_0``.
-            cond: Conditioning vectors, shape ``(batch, cond_dim)``.
+            z_1: Perturbed cells, shape ``(batch, latent_dim)``. Not paired with ``z_0``: the
+                transport is population to population, so the pairing is the coupling's job.
+            cond: Whatever the velocity field takes —
+                :class:`~geneflow.conditioning.tokens.ConditioningTokens` for the
+                cross-attention field, a ``(batch, cond_dim)`` tensor for the FiLM one.
+            weights: Optional per-sample weights, shape ``(batch,)``. The lines differ eightfold
+                in perturbation count (HepG2 at 255 against K562 at 2,161), so without them K562
+                sets the field and the small lines are rounding error. Set from
+                ``train.balance_cell_lines``.
         """
         if z_0.shape != z_1.shape:
             raise ValueError(f"z_0 {tuple(z_0.shape)} and z_1 {tuple(z_1.shape)} must match")
@@ -122,7 +152,7 @@ class ConditionalFlowMatcher(nn.Module):
         t = self.sample_t(z_0.shape[0], z_0.device)
         z_t, target = self.interpolate(z_0, z_1, t)
         predicted = self.field(z_t, t, cond, z_source=z_0)
-        loss = torch.mean((predicted - target) ** 2)
+        loss = flow_matching_loss(predicted, target, weights=weights)
         return FlowMatchingOutput(
             loss=loss, predicted_velocity=predicted, target_velocity=target, t=t
         )

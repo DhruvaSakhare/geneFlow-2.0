@@ -12,8 +12,14 @@ dist/
 .ipynb_checkpoints/
 
 # data and artefacts (never commit raw Perturb-seq or model weights)
-data/
+data/*
 !data/.gitkeep
+# the paper manifest is the paper conditioning layer's config, so it is committed; the paper
+# text it points at is copyrighted and is not
+!data/papers/
+data/papers/*
+!data/papers/manifest.yaml
+!data/papers/README.md
 checkpoints/
 outputs/
 runs/
@@ -21,4 +27,15 @@ wandb/
 *.h5ad
 *.ckpt
 *.pt
-.venv/
+
+# working snapshots this session takes before risky edits; they contain the whole tree
+.gf-*.tgz
+
+# other data formats that must never be committed, whatever directory they land in
+*.npz
+*.parquet
+*.gaf
+*.obo
+*.h5
+*.loom
+*.zarr/

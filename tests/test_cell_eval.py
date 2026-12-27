@@ -246,3 +246,76 @@ def test_our_perturbation_column_is_not_cell_evals_default() -> None:
     from geneflow.evaluation.cell_eval import CELL_EVAL_PERT_COL, DEFAULT_PERT_COL
 
     assert CELL_EVAL_PERT_COL != DEFAULT_PERT_COL
+
+
+def test_the_long_format_is_pivoted_per_metric_not_averaged_across_metrics() -> None:
+    """cell-eval2 0.23.0 returns one row per (perturbation, metric) with the number in "value".
+
+    Averaging every numeric column -- which is what the wide branch does -- collapses the ten-metric
+    profile into one mean over correlations, mean squared errors and Jaccard indices. It produced a
+    plausible 0.4398 for the mean-effect floor and 0.4387 for bilinear, which is a number in the
+    shape of a score that answers no question at all.
+    """
+    import pandas as pd
+
+    from geneflow.evaluation.cell_eval import _flatten_cell_eval_result
+
+    frame = pd.DataFrame(
+        {
+            "perturbation": ["A", "B", "A", "B"],
+            "metric": ["pds_cosine", "pds_cosine", "expr_mse_unbiased", "expr_mse_unbiased"],
+            "value": [0.8, 0.6, -0.02, -0.04],
+        }
+    )
+    scores = _flatten_cell_eval_result(frame)
+
+    assert scores["pds_cosine"] == pytest.approx(0.7)
+    assert scores["expr_mse_unbiased"] == pytest.approx(-0.03)
+    assert "value" not in scores, "the long format's value column is not itself a metric"
+
+
+def test_a_metric_gated_out_everywhere_is_reported_rather_than_dropped() -> None:
+    """All-NaN means the metric did not apply, not that we failed to compute it.
+
+    Dropping the row silently makes a gated metric indistinguishable from one we never ran, which
+    is the difference between "cell-eval2 declined to score this" and "we forgot".
+    """
+    import pandas as pd
+
+    from geneflow.evaluation.cell_eval import _flatten_cell_eval_result
+
+    frame = pd.DataFrame(
+        {
+            "perturbation": ["A", "B", "A", "B"],
+            "metric": ["de_reach_raw", "de_reach_raw", "pds_cosine", "pds_cosine"],
+            "value": [float("nan"), float("nan"), 0.5, 0.7],
+        }
+    )
+    scores = _flatten_cell_eval_result(frame)
+
+    assert scores["de_reach_raw__all_nan"] == 1.0
+    assert "de_reach_raw" not in scores
+    assert scores["pds_cosine"] == pytest.approx(0.6)
+
+
+def test_a_partly_gated_metric_averages_what_is_there_and_says_how_much_is_missing() -> None:
+    """Two of three perturbations scored is a mean over two, with the omission on the record.
+
+    Without the count, a metric averaged over a third of the panel is reported beside one averaged
+    over all of it, with nothing to tell them apart.
+    """
+    import pandas as pd
+
+    from geneflow.evaluation.cell_eval import _flatten_cell_eval_result
+
+    frame = pd.DataFrame(
+        {
+            "perturbation": ["A", "B", "C"],
+            "metric": ["pds_cosine"] * 3,
+            "value": [0.4, 0.6, float("nan")],
+        }
+    )
+    scores = _flatten_cell_eval_result(frame)
+
+    assert scores["pds_cosine"] == pytest.approx(0.5)
+    assert scores["pds_cosine__n_omitted"] == 1.0

@@ -441,7 +441,31 @@ def _flatten_cell_eval_result(result: object) -> dict[str, float]:
         else:
             raise TypeError(f"cell-eval2 returned {type(frame)!r}, which has no table to average")
 
-    scores: dict[str, float] = {}
+    # 0.23.0 returns LONG format: one row per (perturbation, metric), with the number in a column
+    # literally called "value". Averaging every numeric column, as the wide branch below does,
+    # collapses the whole profile into a single mean over ten incommensurable metrics -- a figure
+    # that looks like a score, sits in the table where a score belongs, and means nothing. It
+    # reported 0.4398 for the floor and 0.4387 for bilinear, which is an average of correlations,
+    # mean squared errors and Jaccard indices.
+    long_columns = {"metric", "value"}
+    if long_columns <= set(frame.columns):
+        values = pd.to_numeric(frame["value"], errors="coerce")
+        scores: dict[str, float] = {}
+        for metric, rows in frame.assign(_value=values).groupby("metric", sort=False):
+            numbers = rows["_value"]
+            if not numbers.notna().any():
+                # Reported rather than dropped: a metric that is NaN for every perturbation has
+                # been gated out on the real side, and silently omitting it from the table reads
+                # as "we did not compute it" instead of "it did not apply".
+                scores[f"{metric}__all_nan"] = 1.0
+                continue
+            scores[str(metric)] = float(numbers.mean())  # pandas mean skips NaN
+            missing = int(numbers.isna().sum())
+            if missing:
+                scores[f"{metric}__n_omitted"] = float(missing)
+        return scores
+
+    scores = {}
     for column in frame.columns:
         values = pd.to_numeric(frame[column], errors="coerce")
         if values.notna().any():

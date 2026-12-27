@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import gc
+import json
 from pathlib import Path
 
 import numpy as np
@@ -54,6 +55,21 @@ def main() -> int:
         help="perturbations to compare; the check is about agreement, not coverage",
     )
     parser.add_argument(
+        "--emit",
+        choices=["log1p", "none"],
+        default=None,
+        help=(
+            "measure ONE normalisation and write its effect sizes as JSON to --out, instead of "
+            "comparing. Holding both populations live ran out of memory at 256 GB -- KOLF2.1J "
+            "keeps 564,301 cells after the group cap and the loader caches -- so the comparison "
+            "runs as two processes and a third that reads both files"
+        ),
+    )
+    parser.add_argument(
+        "--compare", nargs=2, default=None, metavar="JSON", help="two --emit files to compare"
+    )
+    parser.add_argument("--out", default=None, help="where --emit writes its JSON")
+    parser.add_argument(
         "--threshold",
         type=float,
         default=0.8,
@@ -73,8 +89,22 @@ def main() -> int:
     if not specs:
         raise SystemExit(f"{args.config} declares no dataset named {args.dataset!r}")
 
+    if args.compare:
+        left, right = (json.loads(Path(p).read_text()) for p in args.compare)
+        sizes = {left["normalisation"]: left["sizes"], right["normalisation"]: right["sizes"]}
+        if set(sizes) != {"log1p", "none"}:
+            raise SystemExit(
+                f"--compare needs one log1p file and one none file, got {sorted(sizes)}"
+            )
+        return _report(sizes, args.threshold)
+
+    wanted = (
+        (("log1p", True),) if args.emit == "log1p" else
+        (("none", False),) if args.emit == "none" else
+        (("log1p", True), ("none", False))
+    )
     sizes: dict[str, dict[str, float]] = {}
-    for normalisation, log1p in (("log1p", True), ("none", False)):
+    for normalisation, log1p in wanted:
         # The only difference between the two reads is the log1p flag. The target sum, the batch
         # handling and the cell cap are held identical, because the question is what the transform
         # does and nothing else.
@@ -114,6 +144,20 @@ def main() -> int:
                 max(values),
             )
 
+    if args.emit:
+        if not args.out:
+            raise SystemExit("--emit needs --out")
+        Path(args.out).write_text(
+            json.dumps({"normalisation": args.emit, "sizes": sizes[args.emit]}, indent=2)
+        )
+        logger.info("wrote %s: %d perturbations", args.out, len(sizes[args.emit]))
+        return 0
+
+    return _report(sizes, args.threshold)
+
+
+def _report(sizes: dict[str, dict[str, float]], threshold: float) -> int:
+    """Compare the two paths' effect sizes by rank and say whether they agree."""
     shared = sorted(set(sizes["log1p"]) & set(sizes["none"]))
     if len(shared) < 20:
         raise SystemExit(
@@ -134,14 +178,14 @@ def main() -> int:
     print(f"median raw / median log1p effect size: {ratio:.1f}x")
     print(f"Spearman between the two paths' effect sizes: {rho:.4f}")
 
-    if rho >= args.threshold:
+    if rho >= threshold:
         print(
-            f"AGREE (>= {args.threshold}): the counts path orders perturbations the same way, so "
+            f"AGREE (>= {threshold}): the counts path orders perturbations the same way, so "
             "it is measuring the same biology on a different axis."
         )
         return 0
     print(
-        f"DISAGREE (< {args.threshold}): the two paths do not even agree on which perturbations "
+        f"DISAGREE (< {threshold}): the two paths do not even agree on which perturbations "
         "move the cell most. The counts path is wrong rather than interestingly different, and no "
         "cell-eval2 number computed through it should be reported."
     )

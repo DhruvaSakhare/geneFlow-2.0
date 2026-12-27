@@ -41,8 +41,10 @@ from geneflow.utils.logging import configure_logging, get_logger
 logger = get_logger("sweep_penalty")
 
 
-def _correlation(predicted: np.ndarray, observed: np.ndarray) -> float:
-    """Pearson between two effect vectors, 0.0 where one of them does not vary."""
+def _correlation(predicted: np.ndarray | None, observed: np.ndarray) -> float:
+    """Pearson between two effect vectors, 0.0 where one is absent or does not vary."""
+    if predicted is None:
+        return 0.0
     if predicted.std() == 0 or observed.std() == 0:
         return 0.0
     return float(np.corrcoef(predicted, observed)[0, 1])
@@ -105,8 +107,30 @@ def main() -> int:
     keys = sorted(test.perturbed, key=str)
     truth = {key: np.asarray(test.mean_effect(key), dtype=np.float64) for key in keys}
 
+    def effect(model: object, key: object) -> np.ndarray | None:
+        """One arm's predicted effect for one key, with each arm's own calling convention.
+
+        The arms do not share a signature. MeanEffectBaseline.effect_for takes an ExperimentKey;
+        the bilinear and linear arms take the target gene as a STRING and return None where the
+        gene has no embedding, with the fallback applied in predict() rather than here. Passing a
+        key to the latter returns None for every gene, which is what crashed the first run of this
+        sweep -- and it crashed rather than silently scoring zero only because None has no .std.
+        """
+        try:
+            value = model.effect_for(key)  # type: ignore[attr-defined]
+        except (TypeError, AttributeError):
+            value = None
+        if value is None:
+            gene = getattr(key, "target_gene", None)
+            if gene is not None:
+                value = model.effect_for(gene)  # type: ignore[attr-defined]
+        if value is None:
+            # No embedding: this is the fallback the grid applies, made explicit here.
+            value = getattr(model, "_bias", None)
+        return None if value is None else np.asarray(value, dtype=np.float64)
+
     floor = MeanEffectBaseline().fit(train)
-    floor_scores = {key: _correlation(floor.effect_for(key), truth[key]) for key in keys}
+    floor_scores = {key: _correlation(effect(floor, key), truth[key]) for key in keys}
     floor_mean = float(np.mean(list(floor_scores.values())))
     print(f"\nmean-effect floor: {floor_mean:.4f} mean per-gene correlation over {len(keys)} genes")
 
@@ -127,7 +151,7 @@ def main() -> int:
             gene_features=features,
             seed=0,
         ).fit(train)
-        scores = {key: _correlation(model.effect_for(key), truth[key]) for key in keys}
+        scores = {key: _correlation(effect(model, key), truth[key]) for key in keys}
         mean = float(np.mean(list(scores.values())))
         wins = sum(1 for key in keys if scores[key] > floor_scores[key])
         rows.append({"penalty": penalty, "mean": mean, "wins": wins})

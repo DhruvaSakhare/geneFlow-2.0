@@ -303,7 +303,12 @@ def main() -> int:
     # Per-batch control coverage, printed because the count alone hides the failure: 200 controls
     # reads as "some controls" while meaning "no batch has enough to difference against".
     control_rows = adata.obs[adata.obs["gene_target"] == control_label]
+    # observed=True: `sample` is stored as categorical, so value_counts otherwise returns a zero
+    # row for every category no control cell landed in. That is what made this check report
+    # "223 of 223 batches carry any control cell, median 0 per covered batch" -- a contradiction
+    # produced by counting empty categories as covered batches.
     per_batch = control_rows["sample"].value_counts()
+    per_batch = per_batch[per_batch > 0]
     batches = adata.obs["sample"].nunique()
     covered = int((per_batch >= 10).sum())
     print(

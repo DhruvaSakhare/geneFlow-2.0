@@ -1,0 +1,267 @@
+"""Adapter to Arc Institute's cell-eval2, which produces the reported numbers.
+
+Our own metrics in :mod:`geneflow.evaluation.metrics` stay, because they are fast enough to
+watch during training. They are not the result. The headline numbers come from cell-eval2's
+``vcc2026`` preset, which is what the challenge scores, so the write-up quotes that and nothing
+else.
+
+What cell-eval2 expects, from its README:
+
+* two AnnData ``.h5ad`` files, predicted and real;
+* ``pert_col`` naming the obs column holding the target gene (``target_gene`` in the examples);
+* ``control`` naming the control label in that column (``non-targeting``);
+* ``input_type``, with ``"counts"`` the usual choice.
+
+Run it with::
+
+    cell-eval2 run -ap pred.h5ad -ar real.h5ad --preset vcc2026 \\
+        --pert-col target_gene --control non-targeting -o out/
+
+Two of its rules bite on anything this model produces, and both are checked before writing
+rather than discovered after a cluster job:
+
+1. ``validate_input`` **refuses fractional values** when ``input_type="counts"``. Our decoder
+   emits expected counts, which are fractional by construction, so a prediction has to be
+   rounded or sampled, or declared as something other than counts. That is a modelling choice,
+   not a formatting detail, so :func:`prepare_counts` makes it explicit and refuses to guess.
+2. Cell-level checks run only on perturbations with **at least 50 cells on both sides**. Since
+   we choose how many control cells to transport, falling below that is self-inflicted and
+   worth catching early.
+
+**This project's choice on (1) is Poisson sampling** (``counts_mode="sample"``), set in
+``configs/eval/*.yaml`` and carried into every written prediction. Rounding was the alternative.
+Sampling wins because the NB decoder's expected counts are the parameter of a count likelihood,
+not a measurement: drawing from it is the decoder's own generative story, and it preserves
+cell-to-cell spread, which the population metrics are measuring and which rounding flattens. The
+cost is sampling noise in the predicted population mean, which matters less than the spread
+because every effect metric averages over cells anyway. Anything quoting these numbers should say
+so, since a run scored after rounding is not comparable with one scored after sampling.
+
+Interface details the README does not pin down — var naming, gene-ordering rules, and whether
+it wants per-cell or pseudobulk input — are not guessed at here. Per-cell is implied by the
+obs-column language. Confirm against ``docs/tutorial.md`` and ``docs/vcc2026_metrics/`` before
+trusting a submission, and treat :data:`CELL_EVAL_UNVERIFIED` as the list of what to check.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from pathlib import Path
+
+import numpy as np
+
+#: Points the README does not settle. Verify before relying on a submission.
+CELL_EVAL_UNVERIFIED = (
+    "var naming: gene symbols or Ensembl IDs",
+    "whether var order must match the real AnnData exactly",
+    "whether cell-eval2 wants per-cell predictions or pseudobulk",
+    "the exact vcc2026 submission requirements (docs/vcc2026_metrics/)",
+)
+
+#: The defaults cell-eval2's own README uses.
+DEFAULT_PERT_COL = "target_gene"
+DEFAULT_CONTROL = "non-targeting"
+DEFAULT_PRESET = "vcc2026"
+
+#: Below this, cell-eval2 skips a perturbation's cell-level checks.
+MIN_CELLS_PER_PERTURBATION = 50
+
+
+def prepare_counts(
+    expression: np.ndarray,
+    mode: str,
+    rng: np.random.Generator | None = None,
+) -> np.ndarray:
+    """Turn the decoder's expected counts into something ``input_type="counts"`` accepts.
+
+    The decoder predicts a *mean* per gene, which is fractional. cell-eval2 rejects fractional
+    values declared as counts, so one of these has to be chosen deliberately:
+
+    * ``"sample"`` — draw Poisson counts around the predicted mean. Keeps the count model
+      honest and puts realistic cell-to-cell spread into the predicted population, which is what
+      a population metric is measuring. Adds sampling noise to the population mean.
+    * ``"round"`` — round to the nearest integer. No added noise, but it understates the spread
+      of the predicted population, and the spread is part of what is being scored.
+    * ``"none"`` — leave the values alone. Then do **not** declare ``input_type="counts"``, or
+      cell-eval2 will refuse the file.
+
+    Args:
+        expression: Predicted expression, shape ``(n_cells, n_genes)``, non-negative.
+        mode: ``"sample"``, ``"round"`` or ``"none"``.
+        rng: Generator for ``"sample"``; seeded for reproducibility.
+
+    Returns:
+        The prepared matrix, same shape.
+    """
+    if mode not in {"sample", "round", "none"}:
+        raise ValueError(f"unknown mode {mode!r}; expected 'sample', 'round' or 'none'")
+    expression = np.asarray(expression, dtype=np.float32)
+    if (expression < 0).any():
+        raise ValueError("predicted expression has negative values; counts cannot be negative")
+
+    if mode == "none":
+        return expression
+    if mode == "round":
+        return np.rint(expression).astype(np.float32)
+    generator = rng if rng is not None else np.random.default_rng(0)
+    return generator.poisson(expression).astype(np.float32)
+
+
+def check_fractional(expression: np.ndarray, input_type: str) -> None:
+    """Fail early on the error cell-eval2's ``validate_input`` would raise.
+
+    Raises:
+        ValueError: If ``input_type`` is ``"counts"`` and the matrix holds fractional values.
+    """
+    if input_type != "counts":
+        return
+    values = np.asarray(expression)
+    if not np.allclose(values, np.rint(values)):
+        offending = float(values[~np.isclose(values, np.rint(values))][0])
+        raise ValueError(
+            f"input_type='counts' but the matrix holds fractional values (e.g. {offending}); "
+            "cell-eval2's validate_input will refuse this. Pass it through prepare_counts with "
+            "mode='sample' or 'round', or declare a different input_type."
+        )
+
+
+def check_cells_per_perturbation(
+    target_genes: Sequence[str],
+    control_label: str = DEFAULT_CONTROL,
+    minimum: int = MIN_CELLS_PER_PERTURBATION,
+) -> dict[str, int]:
+    """Report perturbations with too few cells for cell-eval2's cell-level checks.
+
+    How many control cells to transport is our choice, so landing below the threshold is
+    self-inflicted. This returns rather than raises: a thin perturbation is usually a reason to
+    sample more cells, not to abort a finished run.
+
+    Args:
+        target_genes: One entry per predicted cell.
+        control_label: The non-targeting label, which is counted but not required to clear the
+            threshold in the same way.
+        minimum: The threshold.
+
+    Returns:
+        ``{target_gene: n_cells}`` for perturbations below ``minimum``, control excluded.
+    """
+    counts: dict[str, int] = {}
+    for gene in target_genes:
+        counts[gene] = counts.get(gene, 0) + 1
+    return {
+        gene: n for gene, n in sorted(counts.items()) if n < minimum and gene != control_label
+    }
+
+
+def check_genes_match(predicted_genes: Sequence[str], real_genes: Sequence[str]) -> None:
+    """Refuse a prediction whose gene space differs from the reference.
+
+    The README does not state whether cell-eval2 reorders var itself. Rather than rely on it,
+    this requires the same genes in the same order: a silent misalignment scores a model against
+    the wrong genes and still produces a plausible-looking number.
+    """
+    if list(predicted_genes) == list(real_genes):
+        return
+    missing = sorted(set(real_genes) - set(predicted_genes))
+    extra = sorted(set(predicted_genes) - set(real_genes))
+    if missing or extra:
+        raise ValueError(
+            f"gene spaces differ: {len(missing)} missing (e.g. {missing[:3]}), "
+            f"{len(extra)} unexpected (e.g. {extra[:3]})"
+        )
+    raise ValueError(
+        "same genes but in a different order; reindex the prediction onto the reference's var "
+        "order before writing"
+    )
+
+
+def build_run_command(
+    pred_path: str | Path,
+    real_path: str | Path,
+    out_dir: str | Path,
+    preset: str = DEFAULT_PRESET,
+    pert_col: str = DEFAULT_PERT_COL,
+    control: str = DEFAULT_CONTROL,
+    input_type: str = "counts",
+) -> list[str]:
+    """The ``cell-eval2 run`` invocation for a prediction.
+
+    Returned rather than executed: scoring is a deliberate step, and on the cluster it belongs in
+    a submit script next to the training jobs.
+    """
+    return [
+        "cell-eval2",
+        "run",
+        "-ap",
+        str(pred_path),
+        "-ar",
+        str(real_path),
+        "--preset",
+        preset,
+        "--pert-col",
+        pert_col,
+        "--control",
+        control,
+        "--input-type",
+        input_type,
+        "-o",
+        str(out_dir),
+    ]
+
+
+def write_predictions(
+    path: str | Path,
+    expression: np.ndarray,
+    target_genes: Sequence[str],
+    gene_names: Sequence[str],
+    reference_genes: Sequence[str] | None = None,
+    input_type: str = "counts",
+    pert_col: str = DEFAULT_PERT_COL,
+) -> Path:
+    """Write predictions as the ``.h5ad`` cell-eval2 reads.
+
+    Validates before writing, since every check here is cheaper than a failed scoring run.
+
+    Args:
+        path: Destination ``.h5ad``.
+        expression: Predicted expression, shape ``(n_cells, n_genes)``.
+        target_genes: Target gene per predicted cell, length ``n_cells``; control cells carry
+            the control label.
+        gene_names: Column names of ``expression``.
+        reference_genes: The real AnnData's gene order, checked against if given.
+        input_type: Declared to cell-eval2; ``"counts"`` triggers its fractional check.
+        pert_col: The obs column to write the target genes into.
+    """
+    expression = np.asarray(expression)
+    if expression.shape[0] != len(target_genes):
+        raise ValueError(
+            f"{expression.shape[0]} cells but {len(target_genes)} target genes"
+        )
+    if expression.shape[1] != len(gene_names):
+        raise ValueError(f"{expression.shape[1]} columns but {len(gene_names)} gene names")
+
+    check_fractional(expression, input_type)
+    if reference_genes is not None:
+        check_genes_match(gene_names, reference_genes)
+
+    import anndata as ad
+    import pandas as pd
+    from scipy import sparse
+
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+
+    obs = pd.DataFrame(
+        {pert_col: pd.Categorical([str(gene) for gene in target_genes])},
+        index=pd.Index([f"cell_{i}" for i in range(expression.shape[0])], name="cell_id"),
+    )
+    var = pd.DataFrame(index=pd.Index([str(name) for name in gene_names], name="gene"))
+
+    # Sparse on the way out: a predicted population is mostly zeros after Poisson sampling at
+    # single-cell depth, and a dense 18,000-gene block over every perturbation is the difference
+    # between a file that fits on /work3 and one that does not.
+    matrix = sparse.csr_matrix(np.asarray(expression, dtype=np.float32))
+    adata = ad.AnnData(X=matrix, obs=obs, var=var)
+    adata.uns["geneflow_input_type"] = input_type
+    adata.write_h5ad(destination, compression="gzip")
+    return destination

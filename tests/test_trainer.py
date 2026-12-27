@@ -581,9 +581,9 @@ def test_validate_reports_discrimination_in_range(tmp_path: Path) -> None:
     # this passes its own experiment list.
     experiments = (("K562", "GENE1"), ("K562", "GENE2"), ("HepG2", "GENE3"), ("HepG2", "GENE4"))
     metrics = trainer.validate([make_batch(experiments=experiments)])
-    assert 0.0 <= metrics["discrimination"] <= 1.0
-    assert "discrimination/K562" in metrics
-    assert "discrimination/HepG2" in metrics
+    assert 0.0 <= metrics["pert_discrimination"] <= 1.0
+    assert "pert_discrimination/K562" in metrics
+    assert "pert_discrimination/HepG2" in metrics
     assert metrics["n_discriminated"] == 4
 
 
@@ -596,5 +596,5 @@ def test_validate_does_not_discriminate_against_one_perturbation(tmp_path: Path)
     trainer = make_trainer(tmp_path)
     batch = make_batch(experiments=(("K562", "GENE1"),))
     metrics = trainer.validate([batch])
-    assert math.isnan(metrics["discrimination"])
+    assert math.isnan(metrics["pert_discrimination"])
     assert metrics["n_discriminated"] == 0

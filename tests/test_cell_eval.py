@@ -89,11 +89,22 @@ def test_prepared_counts_pass_their_own_check() -> None:
 
 
 def test_thin_perturbations_are_reported() -> None:
-    """Cell-level checks need 50 cells on both sides, and how many we transport is our choice."""
-    genes = ["GENE_A"] * 60 + ["GENE_B"] * 10 + ["non-targeting"] * 5
-    thin = check_cells_per_perturbation(genes)
-    assert thin == {"GENE_B": 10}
-    assert MIN_CELLS_PER_PERTURBATION == 50
+    """The floor is cell-eval2's own, which is 4 -- read from context.MIN_CELLS, not assumed.
+
+    This test asserted 50 until the package was actually installed and read. At 4, essentially
+    every held-out perturbation qualifies at any cap we use, so the cell-count floor is not the
+    constraint it was treated as.
+    """
+    assert MIN_CELLS_PER_PERTURBATION == 4
+    genes = ["GENE_A"] * 60 + ["GENE_B"] * 2 + ["non-targeting"] * 5
+    assert check_cells_per_perturbation(genes) == {"GENE_B": 2}
+
+
+def test_a_perturbation_at_the_floor_is_not_thin() -> None:
+    """Exactly at the floor passes; one below does not. Off-by-one here silently drops genes."""
+    assert check_cells_per_perturbation(["A"] * MIN_CELLS_PER_PERTURBATION) == {}
+    short = MIN_CELLS_PER_PERTURBATION - 1
+    assert check_cells_per_perturbation(["A"] * short) == {"A": short}
 
 
 def test_a_fully_covered_prediction_reports_nothing() -> None:
@@ -195,7 +206,43 @@ def test_the_writer_still_validates_before_writing(tmp_path) -> None:
     assert not path.exists()
 
 
-def test_the_unverified_list_is_not_empty() -> None:
-    """What the README does not settle is written down rather than guessed."""
+def test_what_was_settled_is_recorded_with_how() -> None:
+    """The var conventions were the dangerous ones, so they must be written down, not remembered.
+
+    A wrong var convention scores the wrong genes and still returns plausible numbers, so the
+    record of what was checked is part of the guard rather than documentation of it.
+    """
+    from geneflow.evaluation.cell_eval import CELL_EVAL_VERIFIED
+
+    for topic in ("var naming", "var order", "per-cell or pseudobulk", "cell floor", "package"):
+        assert topic in CELL_EVAL_VERIFIED, f"{topic} is not recorded as settled"
+
+    # The two that would fail silently: order is strict, naming is not.
+    assert "exactly" in CELL_EVAL_VERIFIED["var order"]
+    assert "Agnostic" in CELL_EVAL_VERIFIED["var naming"]
+
+
+def test_what_is_still_unsettled_is_also_recorded() -> None:
+    """An empty unverified list would claim more certainty than was earned."""
     assert CELL_EVAL_UNVERIFIED
-    assert any("var" in item for item in CELL_EVAL_UNVERIFIED)
+    assert any("counts" in item for item in CELL_EVAL_UNVERIFIED)
+
+
+def test_the_competition_metric_set_is_pinned() -> None:
+    """Ten metrics, from the package's own profile -- not the six we had been saying."""
+    from geneflow.evaluation.cell_eval import VCC2026_METRICS
+
+    assert len(VCC2026_METRICS) == 10
+    assert "pds_cosine" in VCC2026_METRICS
+    # None of the genuinely cell-level covariance metrics is in the competition set.
+    assert not any(name.startswith("cell_cov") for name in VCC2026_METRICS)
+
+
+def test_our_perturbation_column_is_not_cell_evals_default() -> None:
+    """The trap worth a test: cell-eval2 defaults to 'target', our column is 'target_gene'.
+
+    Left unpassed, the scorer finds no perturbations rather than erroring informatively.
+    """
+    from geneflow.evaluation.cell_eval import CELL_EVAL_PERT_COL, DEFAULT_PERT_COL
+
+    assert CELL_EVAL_PERT_COL != DEFAULT_PERT_COL

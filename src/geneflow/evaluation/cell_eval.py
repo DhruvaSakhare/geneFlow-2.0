@@ -50,21 +50,69 @@ from pathlib import Path
 
 import numpy as np
 
-#: Points the README does not settle. Verify before relying on a submission.
+#: Settled on 2026-12-27 by reading cell-eval2 0.23.0's own source, not its README. Kept as a
+#: record of what was checked and how, because each of these was wrong in a way no error would
+#: have surfaced -- a mismatched var convention scores the wrong genes and still returns numbers.
+CELL_EVAL_VERIFIED = {
+    "package": (
+        "`cell-eval2` (0.23.0) is a DIFFERENT distribution from `cell-eval` (0.8.2). The latter "
+        "is the 2025 tool and has no vcc2026 profile at all; its `vcc` profile is three metrics. "
+        "Reading the wrong one yields a confident, wrong description of the competition."
+    ),
+    "var naming": (
+        "Agnostic. cell-eval2 compares the predicted and real var indexes only against each "
+        "other, so symbols and Ensembl IDs are equally acceptable provided both sides agree."
+    ),
+    "var order": (
+        "MUST match exactly. The check is np.array_equal on the two var indexes, so reordered "
+        "columns raise rather than being realigned -- membership is not enough."
+    ),
+    "per-cell or pseudobulk": (
+        "Neither, in the sense the question assumed: competition.COMPARISON_STATISTIC is 'mean', "
+        "so every vcc2026 metric is computed against the per-perturbation mean. The genuinely "
+        "cell-level metrics (cell_cov_corr, cell_cov_eig_ratio, cell_cov_ccc) are in a separate "
+        "`cell` profile the competition does not use. No decoder is needed to score the "
+        "closed-form arms on the full competition set."
+    ),
+    "cell floor": (
+        "context.MIN_CELLS is 4 for the mean-based metrics. The larger `min_cells` gate in "
+        "cellstream applies only to the covariance metrics, which vcc2026 does not include."
+    ),
+}
+
+#: Still unsettled.
 CELL_EVAL_UNVERIFIED = (
-    "var naming: gene symbols or Ensembl IDs",
-    "whether var order must match the real AnnData exactly",
-    "whether cell-eval2 wants per-cell predictions or pseudobulk",
-    "the exact vcc2026 submission requirements (docs/vcc2026_metrics/)",
+    "whether `counts` validation accepts our clamped, resampled control cells, which are "
+    "continuous but neither discrete nor fractional -- a narrow window to land in",
 )
 
-#: The defaults cell-eval2's own README uses.
+#: cell-eval2's own defaults, from EvalConfig. `pert_col` is the trap: it is 'target', where our
+#: column is 'target_gene', so it has to be passed explicitly or the scorer finds no perturbations.
+CELL_EVAL_PERT_COL = "target"
 DEFAULT_PERT_COL = "target_gene"
 DEFAULT_CONTROL = "non-targeting"
 DEFAULT_PRESET = "vcc2026"
+DEFAULT_INPUT_TYPE = "counts"
+DEFAULT_TARGET_SUM = 1e6
+BULK_TARGET_SUM = 50_000.0
 
-#: Below this, cell-eval2 skips a perturbation's cell-level checks.
-MIN_CELLS_PER_PERTURBATION = 50
+#: The ten metrics the 2026 competition scores, in the package's own order.
+VCC2026_METRICS = (
+    "pds_cosine",
+    "expr_mse_unbiased",
+    "expr_mse_unbiased_capped",
+    "expr_distance_unbiased",
+    "expr_real_mass_ratio",
+    "expr_mse_unbiased_capped_norm",
+    "de_wilcoxon_lfc_nmae",
+    "de_wilcoxon_direction_fidelity_yield_raw",
+    "de_wilcoxon_direction_reach_raw",
+    "de_wilcoxon_sig_jaccard",
+)
+
+#: Below this, cell-eval2 skips a perturbation entirely. Four, not the 50 this once claimed: at
+#: any cap we use, essentially every held-out perturbation qualifies.
+MIN_CELLS_PER_PERTURBATION = 4
 
 
 def prepare_counts(

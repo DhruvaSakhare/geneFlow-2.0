@@ -529,3 +529,51 @@ def test_a_sparse_file_without_library_sizes_is_refused(tmp_path: Path) -> None:
     result = _run(h5, panel_path, tmp_path / "o.npz", "--control-label", "NTC")
     assert result.returncode != 0
     assert "dense or csr export" in result.stdout + result.stderr
+
+
+def test_the_depth_cap_limits_cells_per_target_and_leaves_controls_alone(tmp_path: Path) -> None:
+    """The depth ladder rests on this: perturbed depth varies, the control pool does not.
+
+    Capping per (target, batch) instead would make the cap depend on how many batches a
+    perturbation appears in, which is exactly what the ladder holds fixed.
+    """
+    rng = np.random.default_rng(31)
+    genes = [f"G{i}" for i in range(4)]
+    # AAA has 30 cells over three batches, BBB has 6, controls have 30.
+    counts = rng.poisson(8.0, (66, len(genes))).astype(np.float32)
+    targets = ["NTC"] * 30 + ["AAA"] * 30 + ["BBB"] * 6
+    batches = (
+        [f"b{i % 3}" for i in range(30)]
+        + [f"b{i % 3}" for i in range(30)]
+        + ["b0", "b0", "b1", "b1", "b2", "b2"]
+    )
+
+    h5 = tmp_path / "d.h5ad"
+    _write_h5ad(h5, counts, targets, batches, genes)
+    panel_path = tmp_path / "p.json"
+    panel_path.write_text(json.dumps(genes))
+    out = tmp_path / "o.npz"
+
+    result = _run(
+        h5, panel_path, out, "--batch-col", "channel", "--control-label", "NTC",
+        "--max-cells-per-target", "9",
+    )
+    assert result.returncode == 0, result.stderr[-2000:]
+
+    with np.load(out, allow_pickle=False) as got:
+        names = [str(t) for t in got["targets"]]
+        behind = {n: int(c) for n, c in zip(names, got["n_cells"], strict=True)}
+        assert behind["AAA"] <= 9, f"AAA kept {behind['AAA']} cells against a cap of 9"
+        # BBB had fewer than the cap, so it is untouched rather than padded or dropped.
+        assert behind["BBB"] == 6
+
+    # And the control pool is untouched: capping both would confound the two ladders.
+    full = tmp_path / "full.npz"
+    assert _run(
+        h5, panel_path, full, "--batch-col", "channel", "--control-label", "NTC"
+    ).returncode == 0
+    with np.load(full, allow_pickle=False) as a, np.load(out, allow_pickle=False) as b:
+        # BBB's effect is unchanged, since neither its own cells nor the controls were touched.
+        row_a = [str(t) for t in a["targets"]].index("BBB")
+        row_b = [str(t) for t in b["targets"]].index("BBB")
+        np.testing.assert_allclose(a["effects"][row_a], b["effects"][row_b], rtol=1e-6, atol=1e-6)

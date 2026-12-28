@@ -219,6 +219,21 @@ def main() -> int:
         "component perfectly. This flag exists to measure how much of the floor that is.",
     )
     parser.add_argument(
+        "--targets",
+        default=None,
+        help="a JSON list restricting which perturbations get effects, controls always kept. The "
+        "depth ladder needs the SAME genes at every rung, and which genes can reach the top rung "
+        "is exactly what varies with the cap, so the set has to be named rather than derived.",
+    )
+    parser.add_argument(
+        "--max-cells-per-target",
+        type=int,
+        default=0,
+        help="keep at most this many cells per PERTURBED target, controls untouched. This is the "
+        "depth ladder: H1 differs from the other lines in cell depth, perturbation count, batch "
+        "count, gene set and dataset at once, so only varying depth inside one line isolates it.",
+    )
+    parser.add_argument(
         "--halves",
         action="store_true",
         help="also write two effects per perturbation from disjoint halves of its cells, each "
@@ -334,21 +349,61 @@ def main() -> int:
             n_fine = n_groups
             fine_counts = counts
 
+        drop_rows: list[np.ndarray] = []
+        if args.targets:
+            wanted = set(read_gene_list(args.targets) or [])
+            if not wanted:
+                raise SystemExit(f"{args.targets} holds no list")
+            keep_target = np.isin(targets, list(wanted)) | (targets == args.control_label)
+            if not keep_target.any():
+                raise SystemExit(
+                    f"none of {args.targets}'s {len(wanted)} perturbations is in this file"
+                )
+            drop_rows.append(np.flatnonzero(~keep_target))
+            logger.info(
+                "restricted to %d of %d named perturbations, plus controls",
+                len(set(targets[keep_target]) - {args.control_label}),
+                len(wanted),
+            )
+
+        if args.max_cells_per_target:
+            # Per target, not per (target, batch): the depth of an EFFECT is how many of that
+            # perturbation's cells stand behind it, however they are spread over batches. Capping
+            # per group would make the cap depend on how many batches a perturbation happens to
+            # appear in, which is the thing being held fixed.
+            rng = np.random.default_rng(0)
+            kept_total = 0
+            for target in np.unique(targets):
+                if target == args.control_label:
+                    continue
+                rows = np.flatnonzero(targets == target)
+                if len(rows) > args.max_cells_per_target:
+                    drop_rows.append(rng.permutation(rows)[args.max_cells_per_target :])
+                    kept_total += args.max_cells_per_target
+                else:
+                    kept_total += len(rows)
+            logger.info(
+                "perturbed cells capped at %d per target: %d kept",
+                args.max_cells_per_target,
+                kept_total,
+            )
+
         if args.max_control_cells:
             control_rows = np.flatnonzero(targets == args.control_label)
             if len(control_rows) > args.max_control_cells:
                 dropped = np.random.default_rng(0).permutation(control_rows)[
                     args.max_control_cells :
                 ]
-                keep_mask = np.ones(len(targets), dtype=bool)
-                keep_mask[dropped] = False
+                drop_rows.append(dropped)
                 logger.info(
                     "controls subsampled from %d to %d cells",
                     len(control_rows),
                     args.max_control_cells,
                 )
-            else:
-                keep_mask = np.ones(len(targets), dtype=bool)
+
+        if drop_rows:
+            keep_mask = np.ones(len(targets), dtype=bool)
+            keep_mask[np.concatenate(drop_rows)] = False
         else:
             keep_mask = None
 

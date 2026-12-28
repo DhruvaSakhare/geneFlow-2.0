@@ -42,6 +42,7 @@ from geneflow.data.registry import (
     ReadSpec,
     SplitPolicy,
     VarKeys,
+    with_control_cap,
 )
 from geneflow.models.predictor import ExperimentKey
 
@@ -662,3 +663,36 @@ def test_a_column_compressed_file_is_swept_once_however_it_is_chunked(
     assert len(chunks) == 8  # chunked for the assembly
     assert reads == [40]  # read in one sweep
     assert np.allclose(np.vstack([x for _, x in chunks]), counts)
+
+
+def test_a_requested_control_cap_beats_the_config(k562: Path) -> None:
+    """The caller's cap wins, because the config's binds before the caller can be heard.
+
+    `ReadSpec.control_cap` decides how many control cells are read at all, so a cap applied to the
+    matrix that comes back can only shrink it: asking for more than the config allows was silently
+    a no-op, which is why H1's detection ran on 10,000 control cells while the job asked for
+    20,000. Pins the direction that was broken -- asking for MORE -- not just that the value lands.
+    """
+    spec = DatasetSpec(
+        name="k562",
+        root=k562.parent,
+        paths={"K562": k562.name},
+        format="h5ad",
+        obs_keys=ObsKeys(target_gene="target_gene"),
+        var_keys=VarKeys(index="symbol"),
+        read=ReadSpec(max_cells_per_group=5, max_control_cells=10),
+        control_label=CONTROL_GROUP,
+        normalisation=NormalisationSpec(),
+        split=SplitPolicy(strategy="held_out_perturbation"),
+    )
+
+    raised = with_control_cap([spec], 20)
+    assert raised[0].read.max_control_cells == 20
+    assert raised[0].read.control_cap == 20
+    assert raised[0].read.max_cells_per_group == 5, "only the control cap moves"
+
+    lowered = with_control_cap([spec], 3)
+    assert lowered[0].read.control_cap == 3
+
+    assert with_control_cap([spec], None)[0].read.control_cap == 10
+    assert spec.read.max_control_cells == 10, "the frozen original is untouched"

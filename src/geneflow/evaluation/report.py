@@ -24,7 +24,10 @@ from dataclasses import dataclass
 import numpy as np
 
 from geneflow.baselines.factory import BASELINE_KINDS, build_baseline
-from geneflow.evaluation.metrics import perturbation_discrimination, score_populations
+from geneflow.evaluation.metrics import (
+    perturbation_discrimination_score,
+    score_populations,
+)
 from geneflow.evaluation.predictions import evaluate_predictor
 from geneflow.models.predictor import (
     CONTROL_LABEL,
@@ -153,7 +156,7 @@ def score_context(
 
     if len(genes) >= 2:
         baseline = control.mean(axis=0)
-        scores["discrimination"] = perturbation_discrimination(
+        scores["pert_discrimination"] = perturbation_discrimination_score(
             {gene: predicted[gene].mean(axis=0) - baseline for gene in genes},
             {gene: observed[gene].mean(axis=0) - baseline for gene in genes},
         )
@@ -235,12 +238,12 @@ def run_baselines(
             seed=seed,
         )
         logger.info(
-            "%s on %s: delta_pearson=%.3f discrimination=%s",
+            "%s on %s: delta_pearson=%.3f pert_discrimination=%s",
             kind,
             cell_line,
             results[kind].get("delta_pearson", float("nan")),
-            f"{results[kind]['discrimination']:.3f}"
-            if "discrimination" in results[kind]
+            f"{results[kind]['pert_discrimination']:.3f}"
+            if "pert_discrimination" in results[kind]
             else "n/a",
         )
     return results

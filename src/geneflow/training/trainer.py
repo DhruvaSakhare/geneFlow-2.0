@@ -28,7 +28,7 @@ from torch.utils.data import DataLoader
 
 from geneflow.conditioning.assembler import ConditioningAssembler, ConditioningVector
 from geneflow.conditioning.tokens import ConditioningTokens
-from geneflow.evaluation.metrics import perturbation_discrimination
+from geneflow.evaluation.metrics import perturbation_discrimination_score
 from geneflow.models.flow_matching import ConditionalFlowMatcher
 from geneflow.models.sampler import FlowSampler
 from geneflow.models.velocity_field import CrossAttentionVelocityField, VelocityField
@@ -434,13 +434,16 @@ class Trainer:
         for line, by_gene in sorted(effects.items()):
             if len(by_gene) < 2:
                 continue
-            score = perturbation_discrimination(
+            score = perturbation_discrimination_score(
                 {gene: pair[0] for gene, pair in by_gene.items()},
                 {gene: pair[1] for gene, pair in by_gene.items()},
             )
-            metrics[f"discrimination/{line}"] = float(score)
+            metrics[f"pert_discrimination/{line}"] = float(score)
             scores.append(float(score))
-        metrics["discrimination"] = float(np.mean(scores)) if scores else float("nan")
+        # Oriented higher-is-better, like every reported metric. The training log and the scorer
+        # have to agree about direction; a validation curve that fell while the scorer's number
+        # rose would be read as a model getting worse while improving.
+        metrics["pert_discrimination"] = float(np.mean(scores)) if scores else float("nan")
         metrics["n_discriminated"] = float(sum(len(v) for v in effects.values() if len(v) > 1))
         return metrics
 

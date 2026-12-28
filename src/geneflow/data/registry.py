@@ -20,7 +20,7 @@ two populations and then "leave K562 out" would leave only half of it out.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -155,7 +155,9 @@ class NormalisationSpec:
     """Per-dataset expression normalisation.
 
     Attributes:
-        target_sum: Library size each cell is normalised to.
+        target_sum: Library size each cell is normalised to, or ``None`` for none at all --
+            needed by the cell-eval2 counts path, where any scaling makes integer counts
+            fractional and the scorer refuses them.
         log1p: Whether ``log(1 + x)`` follows.
         zscore_against_ntc: Whether each cell is z-scored against the non-targeting controls of
             its own batch. KOLF2.1J does this; the seven-line collection does not.
@@ -440,6 +442,29 @@ def spec_from_config(raw: Mapping[str, Any], name: str | None = None) -> Dataset
         latent_cache=Path(str(latents["cache"])) if latents.get("cache") else None,
         weight=float(raw["weight"]) if raw.get("weight") is not None else None,
     )
+
+
+def with_control_cap(specs: Sequence[DatasetSpec], cap: int | None) -> list[DatasetSpec]:
+    """Override every spec's control-cell cap, so a caller's value beats the config's.
+
+    The cap binds while reading, inside the loader: :attr:`ReadSpec.control_cap` decides how many
+    control cells are ever materialised, so a command-line value applied to the returned matrix can
+    only ever shrink what the loader already chose. On a config capped at 10,000 a request for
+    20,000 is then silently a no-op -- it "works" for every value BELOW the config's, which is the
+    worst way for a knob to fail. Overriding the spec before the load is what makes the request
+    real, and it is done here rather than by editing a config's default because several runs read
+    the same config and a changed default would move their numbers without anyone asking.
+
+    Args:
+        specs: The dataset specs to adjust.
+        cap: Control cells to keep per context, or None to leave each spec as configured.
+
+    Returns:
+        New specs; the originals are frozen and untouched.
+    """
+    if cap is None:
+        return list(specs)
+    return [replace(spec, read=replace(spec.read, max_control_cells=cap)) for spec in specs]
 
 
 def specs_from_config(cfg: Mapping[str, Any]) -> list[DatasetSpec]:

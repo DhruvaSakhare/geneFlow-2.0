@@ -35,6 +35,7 @@ if str(REPO_ROOT / "src") not in sys.path:  # running from a checkout without an
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from geneflow.baselines.factory import BASELINE_KINDS  # noqa: E402
+from geneflow.data.gene_lists import read_gene_list  # noqa: E402
 from geneflow.data.loaders import dataset_feature_axis, load_population, read_h5ad_obs  # noqa: E402
 from geneflow.data.registry import DatasetSpec, specs_from_config  # noqa: E402
 from geneflow.evaluation.report import (  # noqa: E402
@@ -254,16 +255,9 @@ def _named_genes(path: Path | None) -> list[str] | None:
     """A gene list read from JSON, or None. Accepts a bare list or the usual keyed objects."""
     if path is None:
         return None
-    payload = json.loads(path.read_text())
-    if isinstance(payload, dict):
-        for key in ("genes", "perturbations", "novel_usable"):
-            if key in payload:
-                payload = payload[key]
-                break
-    genes = [str(gene) for gene in payload]
-    if not genes:
-        raise ValueError(f"{path} carries no gene names")
-    return genes
+    # Delegates to the package so this and scripts/convert_xatlas.py cannot disagree about what
+    # a gene-list file says; see geneflow.data.gene_lists for why that matters.
+    return read_gene_list(path)
 
 
 def _gene_features(path: Path | None) -> dict[str, np.ndarray] | None:

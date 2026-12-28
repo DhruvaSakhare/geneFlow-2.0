@@ -23,47 +23,11 @@ OUT="${OUT:-/work3/s225191/geneflow2/runs/lm_$LINE}"
 mkdir -p "$OUT"
 
 if [ ! -f "$D/held_${LINE}_240.json" ]; then
-  echo "===== $LINE: perturbations with both halves ====="
-  $P - "$EFFECTS" "$D/targets_$LINE.json" <<'PY'
-import json
-import sys
-
-import numpy as np
-
-# A perturbation missing either half cannot contribute to the split-half ceiling, and a table whose
-# ceiling is measured on a different set from its arms cannot be read as headroom.
-with np.load(sys.argv[1], allow_pickle=False) as handle:
-    names = [str(t) for t in handle["targets"]]
-    a, b = handle["effects_half0"], handle["effects_half1"]
-    usable = (np.abs(a).sum(axis=1) > 0) & (np.abs(b).sum(axis=1) > 0)
-keep = [n for n, ok in zip(names, usable, strict=True) if ok]
-print(f"{len(names)} perturbations, {len(keep)} with both halves", file=sys.stderr)
-if not keep:
-    raise SystemExit("no perturbation has both halves; this line cannot carry a ceiling")
-with open(sys.argv[2], "w") as out:
-    json.dump({"perturbations": keep}, out)
-PY
-  echo "===== $LINE: the genes all four layers cover ====="
-  $P scripts/layer_overlap.py --targets "$D/targets_$LINE.json" \
+  echo "===== $LINE: the held-out list ====="
+  $P scripts/held_out_for_line.py "$EFFECTS" \
     --layers string=$V/derived/string64.npz depmap=$V/derived/depmap64.npz \
       go=$D/go64.npz esmc=$D/esmc64.npz \
-    --out "$D/held_${LINE}_all.json"
-  $P - "$D/held_${LINE}_all.json" "$D/held_${LINE}_240.json" <<'PY'
-import json
-import sys
-
-import numpy as np
-
-from geneflow.data.gene_lists import read_gene_list
-
-genes = sorted(read_gene_list(sys.argv[1]))
-if len(genes) > 240:
-    pick = np.random.default_rng(0).choice(len(genes), size=240, replace=False)
-    genes = [genes[i] for i in sorted(pick)]
-print(f"held out {len(genes)} of the covered genes", file=sys.stderr)
-with open(sys.argv[2], "w") as out:
-    json.dump({"perturbations": genes}, out)
-PY
+    --size 240 --out "$D/held_${LINE}_240.json"
 fi
 
 export HELD="$D/held_${LINE}_240.json"

@@ -115,3 +115,58 @@ def test_a_control_batch_missing_the_scored_line_is_refused() -> None:
     )
     with pytest.raises(SystemExit, match="key mismatch"):
         _split(mismatched, "ctx:L1", {"HELD"})
+
+
+def test_merging_datasets_keeps_their_batch_labels() -> None:
+    """The origin of the bug, upstream of both earlier fixes.
+
+    merge_populations stacked the matrices and dropped the label dicts, so fixing the panel
+    restriction and the split changed nothing: the labels were already gone before either ran.
+    """
+    from geneflow.data.multi import merge_populations
+
+    a_key = ExperimentKey(cell_line="ctx:A", target_gene="AAA")
+    b_key = ExperimentKey(cell_line="ctx:B", target_gene="BBB")
+    a = PopulationData(
+        control={"ctx:A": np.zeros((4, 3), np.float32)},
+        perturbed={a_key: np.ones((4, 3), np.float32)},
+        feature_names=["G0", "G1", "G2"],
+        control_batch={"ctx:A": np.array(["b0", "b0", "b1", "b1"])},
+        perturbed_batch={a_key: np.array(["b0", "b0", "b1", "b1"])},
+    )
+    b = PopulationData(
+        control={"ctx:B": np.zeros((4, 3), np.float32)},
+        perturbed={b_key: np.ones((4, 3), np.float32)},
+        feature_names=["G0", "G1", "G2"],
+        control_batch={"ctx:B": np.array(["c0", "c0", "c1", "c1"])},
+        perturbed_batch={b_key: np.array(["c0", "c0", "c1", "c1"])},
+    )
+
+    merged = merge_populations({"a": a, "b": b})
+    assert merged.control_batch is not None, "the merge dropped the control batch labels"
+    assert set(merged.control_batch) == {"ctx:A", "ctx:B"}
+    assert merged.perturbed_batch is not None
+    for key in (a_key, b_key):
+        assert merged.effect_per_batch(key) is not None
+        assert len(merged.effect_per_batch(key)) == 2
+
+    # One dataset's batch names must not reach another's cells: the labels are keyed per
+    # population, so ctx:A is still differenced against b0/b1 and never against c0/c1.
+    assert set(merged.control_batch["ctx:A"]) == {"b0", "b1"}
+    assert set(merged.control_batch["ctx:B"]) == {"c0", "c1"}
+
+
+def test_merging_datasets_without_labels_stays_none() -> None:
+    """An empty dict would read as "labels exist" and skip every batch for want of a match."""
+    from geneflow.data.multi import merge_populations
+
+    key = ExperimentKey(cell_line="ctx:A", target_gene="AAA")
+    plain = PopulationData(
+        control={"ctx:A": np.zeros((2, 2), np.float32)},
+        perturbed={key: np.ones((2, 2), np.float32)},
+        feature_names=["G0", "G1"],
+    )
+    merged = merge_populations({"a": plain})
+    assert merged.control_batch is None
+    assert merged.perturbed_batch is None
+    assert merged.effect_per_batch(key) is None

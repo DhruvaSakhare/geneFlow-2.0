@@ -168,14 +168,27 @@ def merge_populations(
 
     control: dict[str, np.ndarray] = {}
     perturbed: dict[ExperimentKey, np.ndarray] = {}
+    # The batch labels merge exactly like the matrices they describe: one entry per population,
+    # keyed the same way, so stacking datasets cannot mix one dataset's batches into another's.
+    # Dropping them here is what silently turned every downstream effect into a pooled difference
+    # -- this function is upstream of the panel restriction and the split, both of which were also
+    # dropping them, so fixing those two changed nothing until this one was fixed as well.
+    control_batch: dict[str, np.ndarray] = {}
+    perturbed_batch: dict[ExperimentKey, np.ndarray] = {}
     for data in populations.values():
         control.update(data.control)
         perturbed.update(data.perturbed)
+        if data.control_batch:
+            control_batch.update(data.control_batch)
+        if data.perturbed_batch:
+            perturbed_batch.update(data.perturbed_batch)
     first = next(iter(populations.values()))
     return PopulationData(
         control=control,
         perturbed=perturbed,
         feature_names=list(first.feature_names) if first.feature_names else None,
+        control_batch=control_batch or None,
+        perturbed_batch=perturbed_batch or None,
     )
 
 

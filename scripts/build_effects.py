@@ -31,6 +31,7 @@ minus that batch's control mean, averaged over the batches that carry both.
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 
 import h5py
 import numpy as np
@@ -55,9 +56,133 @@ def _categorical(group: h5py.Group, name: str) -> np.ndarray:
     return values.astype(str)
 
 
+def _accumulate(
+    X,
+    *,
+    path: str,
+    columns: list[tuple[str, int]],
+    fine_of: np.ndarray,
+    n_fine: int,
+    sums: np.ndarray,
+    offset: int,
+    n_rows: int,
+    totals: np.ndarray | None,
+    args,
+) -> None:
+    """Add one file's contribution to the running per-group sums.
+
+    ``offset`` is where this file's cells begin in the concatenated obs, so a file's local row
+    numbers map onto the global group ids. Three layouts are handled, and each is chosen for a
+    different reason rather than by preference:
+
+    * **csc** -- one contiguous slice per gene, so a panel reads only its own columns. Needs a
+      library-size column, because summing them here would mean reading every gene's column, which
+      is the one thing this layout is being used to avoid.
+    * **csr** -- one contiguous slice per CELL, so a row block carries both the panel values and
+      the library sizes of those rows. No counts column needed.
+    * **dense** -- no slice of either kind, so row blocks are read at full width and narrowed in
+      memory. The library sizes come from the same blocks.
+    """
+    encoding = dict(X.attrs).get("encoding-type")
+    panel_cols = np.asarray([var_col for _, var_col in columns])
+
+    if isinstance(X, h5py.Dataset):
+        for start in range(0, n_rows, args.row_block):
+            block = np.asarray(X[start : start + args.row_block], dtype=np.float64)
+            rows = np.arange(offset + start, offset + start + len(block))
+            if totals is None:
+                block_totals = block.sum(axis=1)
+                block_totals[block_totals <= 0] = 1.0
+            else:
+                block_totals = np.where(totals[rows] > 0, totals[rows], 1.0)
+            transformed = np.log1p(block[:, panel_cols] * (args.target_sum / block_totals)[:, None])
+            for out_col in range(len(columns)):
+                sums[:, out_col] += np.bincount(
+                    fine_of[rows], weights=transformed[:, out_col], minlength=n_fine
+                )
+            logger.info("  %s: %d of %d cells", Path(path).name,
+                        min(start + args.row_block, n_rows), n_rows)
+        return
+
+    indptr = np.asarray(X["indptr"][:])
+    data, indices = X["data"], X["indices"]
+
+    if encoding == "csr_matrix":
+        # The panel is a membership test per value here, not a slice: a row holds whichever genes
+        # are non-zero in that cell, in column order, so there is no way to read only the panel.
+        panel_position = np.full(int(max(panel_cols)) + 1, -1, dtype=np.int64)
+        panel_position[panel_cols] = np.arange(len(panel_cols))
+        for start in range(0, n_rows, args.row_block):
+            stop = min(start + args.row_block, n_rows)
+            lo, hi = int(indptr[start]), int(indptr[stop])
+            if hi <= lo:
+                continue
+            cols = np.asarray(indices[lo:hi])
+            values = np.asarray(data[lo:hi], dtype=np.float64)
+            # Which cell each value belongs to, from the row boundaries of this block.
+            bounds = indptr[start : stop + 1] - lo
+            local_rows = np.repeat(np.arange(stop - start), np.diff(bounds))
+            rows = local_rows + offset + start
+
+            if totals is None:
+                # Every gene's value for these cells is in hand, so the library sizes are exact.
+                block_totals = np.bincount(local_rows, weights=values, minlength=stop - start)
+                block_totals[block_totals <= 0] = 1.0
+            else:
+                block_totals = np.where(
+                    totals[offset + start : offset + stop] > 0,
+                    totals[offset + start : offset + stop],
+                    1.0,
+                )
+            scale = args.target_sum / block_totals
+
+            within = cols < len(panel_position)
+            in_panel = np.zeros(len(cols), dtype=bool)
+            in_panel[within] = panel_position[cols[within]] >= 0
+            if not in_panel.any():
+                continue
+            out_cols = panel_position[cols[in_panel]]
+            transformed = np.log1p(values[in_panel] * scale[local_rows[in_panel]])
+            np.add.at(sums, (fine_of[rows[in_panel]], out_cols), transformed)
+            logger.info("  %s: %d of %d cells", Path(path).name, stop, n_rows)
+        return
+
+    if encoding != "csc_matrix":
+        raise SystemExit(
+            f"{path}: X is {encoding!r}; this reader handles csc_matrix, csr_matrix and dense "
+            "arrays."
+        )
+    if totals is None:
+        raise SystemExit(
+            f"{path} has no {args.total_counts_col} column and a csc matrix. Summing library "
+            "sizes here would need every gene's column, which is the one thing the csc path "
+            "exists to avoid; add the column or use a dense or csr export."
+        )
+    safe_totals = np.where(totals > 0, totals, 1.0)
+    scale = args.target_sum / safe_totals
+    for out_col, (_, var_col) in enumerate(columns):
+        lo, hi = int(indptr[var_col]), int(indptr[var_col + 1])
+        if hi <= lo:
+            continue
+        rows = np.asarray(indices[lo:hi]) + offset
+        values = np.asarray(data[lo:hi], dtype=np.float64)
+        # log1p per value, before any summing. Doing it after would compute a different quantity
+        # that would still look like an expression level.
+        transformed = np.log1p(values * scale[rows])
+        sums[:, out_col] += np.bincount(fine_of[rows], weights=transformed, minlength=n_fine)
+        if out_col % 500 == 0:
+            logger.info("  %s: %d of %d panel genes", Path(path).name, out_col, len(columns))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("h5ad")
+    parser.add_argument(
+        "h5ad",
+        nargs="+",
+        help="one or more .h5ad files of ONE experiment. H1 ships as three; their obs are\n"
+        "concatenated before the groups are factorised, so a perturbation spanning files is\n"
+        "one group rather than three.",
+    )
     parser.add_argument("--panel", required=True, help="JSON list of gene symbols to keep")
     parser.add_argument("--out", required=True)
     parser.add_argument("--target-col", default="gene_target")
@@ -108,27 +233,61 @@ def main() -> int:
     if not panel:
         raise SystemExit(f"{args.panel} holds no gene list")
 
-    with h5py.File(args.h5ad, "r") as handle:
-        var = _categorical(handle["var"], args.var_key)
-        obs = handle["obs"]
-        targets = _categorical(obs, args.target_col)
-        batches = (
-            _categorical(obs, args.batch_col)
-            if args.batch_col
-            else np.zeros(len(targets), dtype="<U1")
-        )
-        if args.total_counts_col in obs:
-            totals = np.asarray(obs[args.total_counts_col][:], dtype=np.float64)
-            if totals.ndim != 1 or totals.shape[0] != targets.shape[0]:
+    handles = [h5py.File(path, "r") for path in args.h5ad]
+    try:
+        # Read every file's obs first, so the groups are factorised over ALL cells. Doing it per
+        # file would give each file its own group ids and silently split a perturbation that spans
+        # files -- which is exactly the H1 case, three files of one experiment.
+        var = _categorical(handles[0]["var"], args.var_key)
+        per_file_targets, per_file_batches, per_file_totals, row_counts = [], [], [], []
+        for path, handle in zip(args.h5ad, handles, strict=True):
+            other = _categorical(handle["var"], args.var_key)
+            if list(other) != list(var):
                 raise SystemExit(
-                    f"{args.total_counts_col} has shape {totals.shape} for "
-                    f"{targets.shape[0]} cells"
+                    f"{path} has a different var axis from {args.h5ad[0]} "
+                    f"({len(other)} genes against {len(var)}); they cannot be read as one "
+                    "experiment, since a column would mean a different gene in each."
                 )
-        else:
-            totals = None  # summed from the matrix below, which needs the whole width
+            obs = handle["obs"]
+            file_targets = _categorical(obs, args.target_col)
+            per_file_targets.append(file_targets)
+            per_file_batches.append(
+                _categorical(obs, args.batch_col)
+                if args.batch_col
+                else np.zeros(len(file_targets), dtype="<U1")
+            )
+            row_counts.append(len(file_targets))
+            if args.total_counts_col in obs:
+                per_file_totals.append(np.asarray(obs[args.total_counts_col][:], np.float64))
+            else:
+                per_file_totals.append(None)
+
+        targets = np.concatenate(per_file_targets)
+        batches = np.concatenate(per_file_batches)
+        totals = (
+            np.concatenate(per_file_totals)
+            if all(t is not None for t in per_file_totals)
+            else None
+        )
+        if totals is None:
             logger.info(
                 "no %s column; library sizes will be summed from the matrix",
                 args.total_counts_col,
+            )
+        elif totals.shape[0] != targets.shape[0]:
+            raise SystemExit(
+                f"{args.total_counts_col} has {totals.shape[0]} values for "
+                f"{targets.shape[0]} cells"
+            )
+        if len(args.h5ad) > 1:
+            logger.info(
+                "%d files, %s cells: %s",
+                len(args.h5ad),
+                f"{len(targets):,}",
+                ", ".join(
+                    f"{Path(f).name}={n:,}"
+                    for f, n in zip(args.h5ad, row_counts, strict=True)
+                ),
             )
 
         position = {gene: i for i, gene in enumerate(var)}
@@ -151,6 +310,14 @@ def main() -> int:
         group_target = target_names[present // len(batch_names)]
         group_batch = batch_names[present % len(batch_names)]
         counts = np.bincount(group_of, minlength=n_groups).astype(np.float64)
+        logger.info(
+            "%d cells, %d distinct (target, batch) groups, %d targets, %d batches",
+            len(targets),
+            n_groups,
+            len(np.unique(targets)),
+            len(np.unique(batches)),
+        )
+
         # Halves are assigned per cell WITHIN its group, so each half of a perturbation is
         # differenced against the matching half of that batch's controls and the two are fully
         # independent. Alternating by position within the group keeps the halves equal in size
@@ -166,17 +333,8 @@ def main() -> int:
             fine_of = group_of
             n_fine = n_groups
             fine_counts = counts
-        logger.info(
-            "%d cells, %d distinct (target, batch) groups, %d targets, %d batches",
-            len(targets),
-            n_groups,
-            len(np.unique(targets)),
-            len(np.unique(batches)),
-        )
 
         if args.max_control_cells:
-            # Drop control cells from the accounting entirely, so the kept ones are all that any
-            # effect is differenced against -- the same deficit the cell-based pipeline has.
             control_rows = np.flatnonzero(targets == args.control_label)
             if len(control_rows) > args.max_control_cells:
                 dropped = np.random.default_rng(0).permutation(control_rows)[
@@ -195,8 +353,8 @@ def main() -> int:
             keep_mask = None
 
         if keep_mask is not None:
-            # Zero scale contributes nothing to a sum and the counts are recomputed below, so the
-            # dropped cells leave no trace rather than being averaged in with weight zero.
+            # The excluded cells go to a bucket past the real groups, which is dropped below, so
+            # they leave no trace rather than being averaged in with weight zero.
             fine_of = np.where(keep_mask, fine_of, n_fine)
             fine_of_padded = True
             n_fine = n_fine + 1
@@ -207,69 +365,25 @@ def main() -> int:
         else:
             fine_of_padded = False
 
-        X = handle["X"]
-        encoding = dict(X.attrs).get("encoding-type")
-        dense = isinstance(X, h5py.Dataset)
-        if not dense and encoding != "csc_matrix":
-            raise SystemExit(
-                f"X is {encoding!r}; this reader handles csc_matrix, where each gene is one "
-                "contiguous slice, and dense arrays, which are read in row blocks. A csr file "
-                "would need its own path rather than a flag, since its indptr indexes cells."
-            )
-
         sums = np.zeros((n_fine, len(columns)), dtype=np.float64)
-        if dense:
-            # No per-gene slice exists, so read row blocks at full width and narrow in memory.
-            # The library sizes come from the same blocks when obs has no column for them, which
-            # is why the full width is read rather than just the panel.
-            panel_cols = np.asarray([var_col for _, var_col in columns])
-            # ONE pass. A block carries the library sizes of its own rows, so reading the file
-            # twice -- once to total and once to sum -- doubled the slowest part of the job for
-            # nothing. The first version did that, and with no per-block log in the totals pass it
-            # also looked like a job that had hung.
-            if totals is not None:
-                totals[totals <= 0] = 1.0
-            for start in range(0, len(targets), args.row_block):
-                block = np.asarray(X[start : start + args.row_block], dtype=np.float64)
-                rows = np.arange(start, start + len(block))
-                if totals is None:
-                    block_totals = block.sum(axis=1)
-                    block_totals[block_totals <= 0] = 1.0
-                else:
-                    block_totals = totals[rows]
-                block_scale = args.target_sum / block_totals
-                transformed = np.log1p(block[:, panel_cols] * block_scale[:, None])
-                for out_col in range(len(columns)):
-                    sums[:, out_col] += np.bincount(
-                        fine_of[rows], weights=transformed[:, out_col], minlength=n_fine
-                    )
-                logger.info("  %d of %d cells", min(start + args.row_block, len(targets)),
-                            len(targets))
-        else:
-            if totals is None:
-                raise SystemExit(
-                    f"this file has no {args.total_counts_col} column and a sparse matrix. "
-                    "Summing library sizes here would need every gene's column, which is the one "
-                    "thing the csc path exists to avoid; add the column or use a dense export."
-                )
-            totals[totals <= 0] = 1.0
-            scale = args.target_sum / totals
-            indptr = np.asarray(X["indptr"][:])
-            data, indices = X["data"], X["indices"]
-            for out_col, (_, var_col) in enumerate(columns):
-                start, stop = int(indptr[var_col]), int(indptr[var_col + 1])
-                if stop <= start:
-                    continue
-                rows = np.asarray(indices[start:stop])
-                values = np.asarray(data[start:stop], dtype=np.float64)
-                # log1p per value, before any summing. Doing it after would compute a different
-                # quantity that would still look like an expression level.
-                transformed = np.log1p(values * scale[rows])
-                sums[:, out_col] = np.bincount(
-                    fine_of[rows], weights=transformed, minlength=n_fine
-                )
-                if out_col % 500 == 0:
-                    logger.info("  %d of %d panel genes", out_col, len(columns))
+        offset = 0
+        for path, handle, n_rows in zip(args.h5ad, handles, row_counts, strict=True):
+            _accumulate(
+                handle["X"],
+                path=path,
+                columns=columns,
+                fine_of=fine_of,
+                n_fine=n_fine,
+                sums=sums,
+                offset=offset,
+                n_rows=n_rows,
+                totals=totals,
+                args=args,
+            )
+            offset += n_rows
+    finally:
+        for handle in handles:
+            handle.close()
 
     if fine_of_padded:
         # Drop the bucket the excluded cells were sent to; it is not a group.

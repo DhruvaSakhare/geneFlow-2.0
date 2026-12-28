@@ -125,19 +125,121 @@ def test_log1p_is_applied_before_summing_not_after(tmp_path: Path) -> None:
     assert not np.allclose(wrong, right, rtol=1e-3)
 
 
-def test_a_csr_file_is_refused_rather_than_misread(tmp_path: Path) -> None:
-    """indptr means something different in csr, so reading one as csc would silently mix genes."""
-    h5 = tmp_path / "c.h5ad"
-    counts = np.ones((4, 3), dtype=np.float32)
-    _write_h5ad(h5, counts, ["AAA"] * 2 + ["non-targeting"] * 2, ["ch0"] * 4, ["G0", "G1", "G2"])
-    with h5py.File(h5, "a") as f:
-        f["X"].attrs["encoding-type"] = "csr_matrix"
-    panel_path = tmp_path / "p.json"
-    panel_path.write_text(json.dumps(["G0"]))
+def test_a_csr_file_gives_the_same_effects_as_the_csc_one(tmp_path: Path) -> None:
+    """CSR is read per cell rather than per gene, so it must be shown to agree, not assumed to.
 
-    result = _run(h5, panel_path, tmp_path / "e.npz")
+    It also carries no counts column here: a CSR row block holds every gene of those cells, so the
+    library sizes are exact from the same read.
+    """
+    rng = np.random.default_rng(23)
+    genes = [f"G{i}" for i in range(7)]
+    panel = ["G0", "G3", "G6"]
+    n = 36
+    targets = ["NTC"] * 12 + ["AAA"] * 12 + ["BBB"] * 12
+    batches = [f"b{i % 3}" for i in range(n)]
+    counts = rng.poisson(5.0, (n, len(genes))).astype(np.float32)
+
+    panel_path = tmp_path / "p.json"
+    panel_path.write_text(json.dumps(panel))
+
+    csc_h5 = tmp_path / "csc.h5ad"
+    _write_h5ad(csc_h5, counts, targets, batches, genes)
+    csc_out = tmp_path / "csc.npz"
+    assert _run(
+        csc_h5, panel_path, csc_out, "--batch-col", "channel", "--control-label", "NTC"
+    ).returncode == 0
+
+    csr_h5 = tmp_path / "csr.h5ad"
+    csr = sparse.csr_matrix(counts)
+    with h5py.File(csr_h5, "w") as f:
+        X = f.create_group("X")
+        X.attrs["encoding-type"] = "csr_matrix"
+        X.attrs["shape"] = np.asarray(counts.shape)
+        X.create_dataset("data", data=csr.data.astype(np.float32))
+        X.create_dataset("indices", data=csr.indices.astype(np.int64))
+        X.create_dataset("indptr", data=csr.indptr.astype(np.int64))
+        f.create_group("var").create_dataset("_index", data=np.asarray(genes, dtype="S16"))
+        obs = f.create_group("obs")
+        obs.create_dataset("_index", data=np.asarray([str(i) for i in range(n)], "S8"))
+        obs.create_dataset("gene_target", data=np.asarray(targets, dtype="S24"))
+        obs.create_dataset("channel", data=np.asarray(batches, dtype="S24"))
+    csr_out = tmp_path / "csr.npz"
+    result = _run(
+        csr_h5, panel_path, csr_out, "--batch-col", "channel", "--control-label", "NTC",
+        "--row-block", "5",
+    )
+    assert result.returncode == 0, result.stderr[-2500:]
+
+    with np.load(csc_out, allow_pickle=False) as a, np.load(csr_out, allow_pickle=False) as b:
+        assert [str(x) for x in a["targets"]] == [str(x) for x in b["targets"]]
+        np.testing.assert_allclose(a["effects"], b["effects"], rtol=1e-5, atol=1e-6)
+
+
+def test_several_files_are_read_as_one_experiment(tmp_path: Path) -> None:
+    """H1 ships as three files, and a perturbation spanning them must be ONE group.
+
+    Factorising per file would give each file its own ids and split such a perturbation silently,
+    which would look like several smaller perturbations that happened to agree.
+    """
+    rng = np.random.default_rng(29)
+    genes = [f"G{i}" for i in range(5)]
+    n_each = 18
+    counts = rng.poisson(5.0, (n_each * 2, len(genes))).astype(np.float32)
+    targets = (["NTC"] * 6 + ["AAA"] * 12) * 2
+    batches = ["b0"] * n_each + ["b1"] * n_each
+
+    panel_path = tmp_path / "p.json"
+    panel_path.write_text(json.dumps(genes))
+
+    whole = tmp_path / "whole.h5ad"
+    _write_h5ad(whole, counts, targets, batches, genes)
+    whole_out = tmp_path / "whole.npz"
+    assert _run(
+        whole, panel_path, whole_out, "--batch-col", "channel", "--control-label", "NTC"
+    ).returncode == 0
+
+    first, second = tmp_path / "a.h5ad", tmp_path / "b.h5ad"
+    _write_h5ad(first, counts[:n_each], targets[:n_each], batches[:n_each], genes)
+    _write_h5ad(second, counts[n_each:], targets[n_each:], batches[n_each:], genes)
+    split_out = tmp_path / "split.npz"
+    result = subprocess.run(
+        [
+            sys.executable, "scripts/build_effects.py", str(first), str(second),
+            "--panel", str(panel_path), "--out", str(split_out),
+            "--batch-col", "channel", "--control-label", "NTC",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr[-2500:]
+    assert "2 files" in result.stdout + result.stderr
+
+    with np.load(whole_out, allow_pickle=False) as a, np.load(split_out, allow_pickle=False) as b:
+        assert [str(x) for x in a["targets"]] == [str(x) for x in b["targets"]]
+        # AAA spans both files and both batches; one group per batch, not per file.
+        assert int(a["n_batches"][0]) == int(b["n_batches"][0]) == 2
+        np.testing.assert_allclose(a["effects"], b["effects"], rtol=1e-5, atol=1e-6)
+
+
+def test_files_with_different_var_axes_are_refused(tmp_path: Path) -> None:
+    """A column would mean a different gene in each file, which no later step could detect."""
+    counts = np.ones((4, 3), dtype=np.float32)
+    first = tmp_path / "a.h5ad"
+    _write_h5ad(first, counts, ["AAA"] * 2 + ["NTC"] * 2, ["b0"] * 4, ["G0", "G1", "G2"])
+    second = tmp_path / "b.h5ad"
+    _write_h5ad(second, counts, ["AAA"] * 2 + ["NTC"] * 2, ["b0"] * 4, ["G0", "G1", "G9"])
+    panel_path = tmp_path / "p.json"
+    panel_path.write_text(json.dumps(["G0", "G1"]))
+
+    result = subprocess.run(
+        [
+            sys.executable, "scripts/build_effects.py", str(first), str(second),
+            "--panel", str(panel_path), "--out", str(tmp_path / "o.npz"),
+            "--control-label", "NTC",
+        ],
+        capture_output=True, text=True, check=False,
+    )
     assert result.returncode != 0
-    assert "csc_matrix" in result.stdout + result.stderr
+    assert "different var axis" in result.stdout + result.stderr
 
 
 def test_a_batch_without_controls_is_skipped_not_pooled(tmp_path: Path) -> None:
@@ -426,4 +528,4 @@ def test_a_sparse_file_without_library_sizes_is_refused(tmp_path: Path) -> None:
 
     result = _run(h5, panel_path, tmp_path / "o.npz", "--control-label", "NTC")
     assert result.returncode != 0
-    assert "dense export" in result.stdout + result.stderr
+    assert "dense or csr export" in result.stdout + result.stderr

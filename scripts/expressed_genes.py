@@ -63,10 +63,12 @@ def main() -> int:
     configure_logging()
 
     from geneflow.data.loaders import _shared_gene_space, load_populations
-    from geneflow.data.registry import specs_from_config
+    from geneflow.data.registry import specs_from_config, with_control_cap
 
     cfg = load_config(args.config)
-    specs = specs_from_config(cfg)
+    # Before the load, not after: the cap binds while reading, so a value applied to the
+    # returned matrix could only shrink what the loader already kept.
+    specs = with_control_cap(specs_from_config(cfg), args.max_control_cells)
     gene_space = _shared_gene_space(specs)
     logger.info("shared gene space: %d genes across %d datasets", len(gene_space), len(specs))
     populations = load_populations(specs, gene_space=gene_space)

@@ -55,8 +55,32 @@ if [ ! -d "$CODE" ]; then
   exit 1
 fi
 cd "$CODE"
-export PYTHONPATH=$CODE:${PYTHONPATH:-}
+# THE LIBRARY MUST COME FROM THE SNAPSHOT TOO. `scripts/` is run by path, so it always comes from
+# $CODE, but `import geneflow` does not: the venv carries an editable install pinned to
+# /work3/s225191/geneflow2/code/src, so until $CODE/src precedes it on PYTHONPATH every
+# `import geneflow.*` silently resolves to the SHARED tree at whatever state another thread's sync
+# left it. That is how 31159896 died on a `restrict_to` that existed in its own commit, and it means
+# a run can be attributed to a commit whose library it never executed. PYTHONPATH precedes .pth
+# entries in sys.path, so $CODE/src first is what makes the snapshot authoritative.
+export PYTHONPATH=$CODE/src:$CODE:${PYTHONPATH:-}
 P=/work3/s225191/geneflow2/venv/bin/python
+
+# Which library did we actually get? Printed before any work, and fatal when it is the wrong tree:
+# a run that imports another tree's geneflow produces numbers no commit accounts for, so it must
+# fail here rather than in the middle, or quietly succeed against code nobody reviewed.
+echo "--- library provenance"
+$P -c "import geneflow, geneflow.conditioning.graph as g; print(geneflow.__file__); print(hasattr(g.GeneGraph, 'restrict_to'))"
+GENEFLOW_FILE=$($P -c "import geneflow; print(geneflow.__file__)")
+case "$GENEFLOW_FILE" in
+  "$CODE"/*) ;;
+  *)
+    echo "geneflow resolves to $GENEFLOW_FILE, which is NOT under $CODE."
+    echo "The venv's editable install (code/src) is winning over the snapshot. Refusing to run:"
+    echo "the results would belong to whatever that tree currently holds, not to this commit."
+    exit 1
+    ;;
+esac
+
 
 for OPT in --graph-expressed --graph-min-detection --string-channels; do
   if ! $P scripts/run_effects_fit.py --help 2>&1 | grep -q -- "$OPT"; then

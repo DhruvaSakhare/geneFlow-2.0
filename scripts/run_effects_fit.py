@@ -165,6 +165,30 @@ def main() -> int:
     )
     parser.add_argument("--string-min-score", type=int, default=700)
     parser.add_argument(
+        "--graph-expressed",
+        default=None,
+        help="an .npz from scripts/expressed_genes.py. Restricts the graph to genes DETECTED in "
+        "the scored line's control cells, so neither message passing nor the neighbour average "
+        "reaches a gene the cell type does not transcribe. Degree normalisation is recomputed "
+        "inside the restricted graph, so a node's degree becomes its degree among expressed "
+        "neighbours -- keeping the full-graph degrees would divide an expressed neighbourhood by a "
+        "count including neighbours no longer there.",
+    )
+    parser.add_argument(
+        "--graph-expressed-context",
+        default=None,
+        help="which context's detection rates to use, as dataset:line. Required with "
+        "--graph-expressed when the file holds more than one.",
+    )
+    parser.add_argument(
+        "--graph-min-detection",
+        type=float,
+        default=0.05,
+        help="a gene counts as expressed above this fraction of control cells. 0.05 and 0.10 are "
+        "the two worth reporting; per CELL is the wrong granularity, since at a few thousand UMIs "
+        "most expressed genes read zero in any one cell.",
+    )
+    parser.add_argument(
         "--graph-hops",
         type=int,
         default=1,
@@ -260,6 +284,7 @@ def main() -> int:
         if halves is not None:
             halves = [half[keep] for half in halves]
 
+    held_out_preview = set(read_gene_list(args.target_genes) or [])
     graph = None
     graph_kinds = (
         [k for k in args.kinds if k.startswith("graph_")]
@@ -294,6 +319,66 @@ def main() -> int:
             "combined" if channels is None else "+".join(channels),
             args.string_min_score,
         )
+        if args.graph_expressed:
+            with np.load(args.graph_expressed, allow_pickle=False) as stored:
+                contexts = [k[len("rate__"):] for k in stored.files if k.startswith("rate__")]
+                if not contexts:
+                    raise SystemExit(
+                        f"{args.graph_expressed} holds no rate__<context> array; build it with "
+                        "scripts/expressed_genes.py. It holds "
+                        f"{sorted(stored.files)}."
+                    )
+                context = args.graph_expressed_context or (
+                    contexts[0] if len(contexts) == 1 else None
+                )
+                if context is None:
+                    raise SystemExit(
+                        f"{args.graph_expressed} holds {len(contexts)} contexts {sorted(contexts)};"
+                        " name one with --graph-expressed-context rather than letting the run pick."
+                    )
+                if context not in contexts:
+                    raise SystemExit(
+                        f"{context!r} is not in {args.graph_expressed}; it holds "
+                        f"{sorted(contexts)}"
+                    )
+                axis = [str(g) for g in stored["genes"]]
+                rate = stored[f"rate__{context}"]
+                n_cells_seen = (
+                    int(stored[f"cells__{context}"][0])
+                    if f"cells__{context}" in stored.files
+                    else -1
+                )
+            expressed = {
+                gene for gene, r in zip(axis, rate, strict=True) if r > args.graph_min_detection
+            }
+            before = (graph.n_genes, graph.n_edges)
+            graph = graph.restrict_to(expressed)
+            logger.info(
+                "graph restricted to %s: %d of %d genes detected in more than %.0f%% of %d "
+                "control cells; %d -> %d nodes (%.1f%%), %d -> %d edges (%.1f%%)",
+                context,
+                len(expressed),
+                len(axis),
+                100 * args.graph_min_detection,
+                n_cells_seen,
+                before[0],
+                graph.n_genes,
+                100 * graph.n_genes / before[0],
+                before[1],
+                graph.n_edges,
+                100 * graph.n_edges / max(before[1], 1),
+            )
+            missing = [t for t in sorted(held_out_preview) if t not in expressed]
+            if missing:
+                # A knocked-down gene is normally expressed by construction -- you cannot knock
+                # down what is not transcribed -- so a scored gene failing this is worth seeing
+                # rather than silently losing its node.
+                logger.warning(
+                    "%d of the held-out genes are NOT detected above the threshold and have lost "
+                    "their node: %s",
+                    len(missing),
+                    ", ".join(missing[:12]),
+                )
 
     layers: dict[str, dict[str, np.ndarray]] = {}
     # --split-half measures the data against itself and reads no features, so it needs no layer

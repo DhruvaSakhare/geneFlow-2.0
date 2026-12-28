@@ -508,3 +508,66 @@ def test_split_half_alone_reads_no_layer_file(tmp_path) -> None:
     )
     assert done.returncode == 0, done.stdout + done.stderr
     assert "split-half ceiling" in done.stdout
+
+
+# ------------------------------------------------- pruning to expressed genes
+
+
+def test_restrict_to_drops_nodes_and_their_edges() -> None:
+    """Dhruva's point: a gene the line does not transcribe should not be in its graph at all."""
+    genes = ["A", "B", "C", "D"]
+    graph = _graph([(0, 1, 0.9), (1, 2, 0.8), (2, 3, 0.7)], genes)
+    pruned = graph.restrict_to({"A", "B", "D"})
+    assert pruned.gene_names == ["A", "B", "D"]
+    # A-B survives; B-C and C-D both touched C and are gone.
+    assert pruned.n_edges == 1
+    kept = {
+        (pruned.gene_names[int(a)], pruned.gene_names[int(b)])
+        for a, b in zip(pruned.edge_index[0].tolist(), pruned.edge_index[1].tolist(), strict=True)
+    }
+    assert kept == {("A", "B")}
+    assert float(pruned.edge_weight[0]) == pytest.approx(0.9)
+
+
+def test_restrict_to_recomputes_degree_among_survivors() -> None:
+    """The normalisation must be the restricted graph's own, not the full graph's.
+
+    B has three neighbours in the full graph and one after pruning. If the full-graph degree were
+    carried over, every message into B would be divided by three — shrinking an expressed
+    neighbourhood in proportion to how many unexpressed partners the gene happens to have, which
+    would make the pruning look harmful for a reason that is purely bookkeeping.
+    """
+    genes = ["A", "B", "C", "D"]
+    graph = _graph([(1, 0, 1.0), (1, 2, 1.0), (1, 3, 1.0)], genes).to_undirected()
+    assert float(graph.degree()[1]) == pytest.approx(3.0)
+    pruned = graph.restrict_to({"A", "B"})
+    assert float(pruned.degree()[pruned.gene_names.index("B")]) == pytest.approx(1.0)
+
+
+def test_restrict_to_refuses_an_empty_result() -> None:
+    graph = _graph([(0, 1, 0.9)], ["A", "B"])
+    with pytest.raises(ValueError, match="leaves no nodes"):
+        graph.restrict_to({"NOTHING"})
+
+
+def test_restrict_to_leaves_the_neighbour_arm_reading_fewer_neighbours() -> None:
+    """End to end on the arm that should move most: pruning changes neighbourhoods, not just
+    isolated nodes, so a gene whose only measured neighbour is unexpressed falls back to the bias.
+    """
+    genes = ["TARGET", "EXPRESSED", "SILENT"]
+    graph = _graph([(0, 1, 0.9), (0, 2, 0.9)], genes)
+    rng = np.random.default_rng(11)
+    effects = {g: rng.normal(size=N_FEATURES) for g in ["EXPRESSED", "SILENT"]}
+
+    full = GraphNeighbourPredictor(graph, tau=0.01).fit(_population(effects))
+    pruned = GraphNeighbourPredictor(
+        graph.restrict_to({"TARGET", "EXPRESSED"}), tau=0.01
+    ).fit(_population(effects))
+
+    bias = np.mean([effects[g] for g in ["EXPRESSED", "SILENT"]], axis=0)
+    # With both neighbours it averages them; with one it follows that one.
+    assert not np.allclose(full.effect_for("TARGET"), pruned.effect_for("TARGET"))
+    assert np.allclose(
+        pruned.effect_for("TARGET"),
+        bias + 0.9 * (effects["EXPRESSED"] - bias) / 0.91,
+    )

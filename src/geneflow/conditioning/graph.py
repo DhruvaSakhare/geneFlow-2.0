@@ -133,6 +133,40 @@ class GeneGraph:
         degree.index_add_(0, self.edge_index[1], self.edge_weight.abs())
         return degree
 
+    def restrict_to(self, genes: set[str] | frozenset[str]) -> GeneGraph:
+        """Drop every node outside ``genes``, and every edge touching one.
+
+        This is the per-line pruning: a gene the cell type does not transcribe cannot be party to
+        a real functional relationship there, so an edge to it carries no information about what a
+        knockdown does in that line -- it only dilutes the neighbourhood that message passing
+        averages over.
+
+        Degree normalisation is NOT carried over. :func:`~geneflow.models.gnn.symmetric_norm` and
+        :meth:`degree` both recompute from the edge list, so a node's degree here is its degree
+        among expressed neighbours. That matters: keeping the full-graph degrees would divide an
+        expressed neighbourhood by a count that includes neighbours no longer present, shrinking
+        every message by how many unexpressed partners a gene happens to have.
+
+        Nodes are reindexed, so any embedding keyed by row must be re-gathered by gene name.
+        """
+        keep = [i for i, gene in enumerate(self.gene_names) if gene in genes]
+        if not keep:
+            raise ValueError(
+                "restricting to these genes leaves no nodes at all; the gene set and the graph "
+                "probably disagree about symbols"
+            )
+        remap = torch.full((self.n_genes,), -1, dtype=torch.long)
+        remap[torch.tensor(keep, dtype=torch.long)] = torch.arange(len(keep))
+        source, destination = self.edge_index[0], self.edge_index[1]
+        alive = (remap[source] >= 0) & (remap[destination] >= 0)
+        return GeneGraph(
+            gene_names=[self.gene_names[i] for i in keep],
+            edge_index=torch.stack([remap[source[alive]], remap[destination[alive]]]),
+            edge_weight=self.edge_weight[alive],
+            directed=self.directed,
+            symmetrised=self.symmetrised,
+        )
+
     @classmethod
     def from_arrays(
         cls,

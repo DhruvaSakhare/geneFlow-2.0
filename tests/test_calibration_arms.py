@@ -259,3 +259,25 @@ def test_a_named_held_out_list_is_parsed_and_overrides_the_sampled_fraction(tmp_
     default = run_calibration.build_parser().parse_args(["cfg.yaml", "--lines", "ds:line"])
     assert default.held_out is None
     assert default.held_out_fraction == 0.2
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        ["AAA", "BBB"],
+        {"genes": ["AAA", "BBB"]},
+        {"perturbations": ["AAA", "BBB"]},
+    ],
+    ids=["bare list", "under genes", "under perturbations"],
+)
+def test_every_shape_the_project_writes_a_gene_list_in_is_accepted(shape, tmp_path):
+    """--perturbations and --held-out must read all three shapes.
+
+    The project writes gene lists as a bare list, as ``{"genes": [...]}`` (panel.json and the
+    depth-ladder subsets) and as ``{"perturbations": [...]}``. A hand-rolled reader here accepted
+    only two of the three and killed a run eight seconds in with a KeyError, which is exactly the
+    failure read_gene_list exists to prevent.
+    """
+    listing = tmp_path / "list.json"
+    listing.write_text(json.dumps(shape))
+    assert read_gene_list(str(listing)) == ["AAA", "BBB"]

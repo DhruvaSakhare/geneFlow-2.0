@@ -291,10 +291,12 @@ def main() -> int:
 
     target_genes = None
     if args.perturbations:
-        loaded = json.loads(Path(args.perturbations).read_text())
-        # The project's perturbation lists are written both ways: a bare list, and a dict with
-        # the list under "perturbations". Accept either rather than making the caller know which.
-        target_genes = loaded["perturbations"] if isinstance(loaded, dict) else list(loaded)
+        # The project's gene lists are written at least three ways: a bare list, a dict under
+        # "perturbations", and a dict under "genes" (which is what runs/<line>/panel.json and the
+        # depth-ladder lists use). Reading them by hand here cost a run that died eight seconds in
+        # with a KeyError. read_gene_list already knows every shape the project writes, so use it
+        # rather than keeping a second, worse copy of that knowledge.
+        target_genes = read_gene_list(args.perturbations)
         logger.info(
             "loading %d of the line's perturbations, from %s",
             len(target_genes),

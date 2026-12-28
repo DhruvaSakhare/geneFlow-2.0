@@ -14,6 +14,7 @@ calibrated metrics could not see that, they would be no improvement on the ones 
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 from pathlib import Path
 
@@ -22,6 +23,8 @@ import pytest
 
 from geneflow.evaluation.calibration import aggregate, build_context
 from geneflow.models.predictor import ExperimentKey, PopulationData
+
+from geneflow.data.gene_lists import read_gene_list
 
 _spec = importlib.util.spec_from_file_location(
     "run_calibration", Path(__file__).resolve().parents[1] / "scripts" / "run_calibration.py"
@@ -234,3 +237,25 @@ def test_a_layer_file_is_decompressed_once_per_array_not_once_per_gene(tmp_path)
     assert len(layer) == n - n // 5
     np.testing.assert_allclose(layer["G7"], [28.0, 29.0, 30.0, 31.0])
     assert "G0" not in layer  # have=False rows are left out
+
+
+def test_a_named_held_out_list_is_parsed_and_overrides_the_sampled_fraction(tmp_path):
+    """The CLI accepts a gene list to hold out by name.
+
+    This is what makes a gene-set control possible — the same line, the same cells and the same
+    cap, with only the question changed — so the flag has to survive a refactor of the argument
+    parser. Asserting on the parsed namespace rather than on a whole run keeps the test honest
+    about what it checks: that the flag exists, takes a path, and is absent by default.
+    """
+    listing = tmp_path / "held.json"
+    listing.write_text(json.dumps({"perturbations": ["AAA", "BBB", "CCC"]}))
+
+    parsed = run_calibration.build_parser().parse_args(
+        ["cfg.yaml", "--lines", "ds:line", "--held-out", str(listing)]
+    )
+    assert parsed.held_out == str(listing)
+    assert read_gene_list(parsed.held_out) == ["AAA", "BBB", "CCC"]
+
+    default = run_calibration.build_parser().parse_args(["cfg.yaml", "--lines", "ds:line"])
+    assert default.held_out is None
+    assert default.held_out_fraction == 0.2

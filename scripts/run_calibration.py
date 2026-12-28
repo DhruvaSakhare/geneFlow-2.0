@@ -187,12 +187,21 @@ def _format_table(rows: dict[str, dict[str, float]], metrics: list[str]) -> str:
     return "\n".join(out)
 
 
-def main() -> int:
+def build_parser() -> argparse.ArgumentParser:
+    """The CLI, separated from main so a test can check a flag without running anything."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config")
     parser.add_argument("--lines", nargs="+", required=True, help="context:line, one per fit")
     parser.add_argument("--layers", nargs="+", default=[], help="NAME=PATH")
     parser.add_argument("--kinds", nargs="+", default=["mean_effect", "linear", "bilinear"])
+    parser.add_argument(
+        "--held-out",
+        default=None,
+        help="a JSON gene list to hold out by name, instead of sampling --held-out-fraction of "
+        "the line's perturbations. Everything else this run loads becomes training. Use it to "
+        "ask one line's question of another line's cells; the answer only means something if "
+        "both runs also share the cell cap and the gene axis.",
+    )
     parser.add_argument("--held-out-fraction", type=float, default=0.2)
     parser.add_argument("--max-held-out", type=int, default=250)
     parser.add_argument(
@@ -231,8 +240,19 @@ def main() -> int:
     )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", default=None)
-    args = parser.parse_args()
+    return parser
+
+
+def main() -> int:
+    args = build_parser().parse_args()
     configure_logging()
+
+    # Naming the held-out perturbations rather than sampling them is what makes a gene-set control
+    # possible: the same line, the same cells, the same training rows, and only the question
+    # changed. The layer-matrix thread found that scoring KOLF2.1J on H1's own held-out genes moved
+    # its linear arm from below its floor to above it, so part of "H1 is special" travels with the
+    # genes. A dynamic range measured on one line's genes has to be checked the same way.
+    named_held_out = set(read_gene_list(args.held_out)) if args.held_out else None
 
     # A job killed by the memory limit prints nothing about where it was. Setting
     # GENEFLOW_TRACE_STACKS=30 dumps this process's stack to stderr every thirty seconds, so a run
@@ -311,9 +331,20 @@ def main() -> int:
             print(f"\n!!!! {line}: only {len(keys)} perturbations, skipping")
             continue
 
-        n_held = min(args.max_held_out, max(2, int(len(keys) * args.held_out_fraction)))
-        picked = np.random.default_rng(args.seed).choice(len(keys), size=n_held, replace=False)
-        held = {keys[i] for i in picked}
+        if named_held_out is None:
+            n_held = min(args.max_held_out, max(2, int(len(keys) * args.held_out_fraction)))
+            picked = np.random.default_rng(args.seed).choice(len(keys), size=n_held, replace=False)
+            held = {keys[i] for i in picked}
+        else:
+            held = {k for k in keys if k.target_gene in named_held_out}
+            missing = named_held_out - {k.target_gene for k in held}
+            print(
+                f"\n{line}: holding out {len(held)} named perturbations"
+                + (f", {len(missing)} of the list not perturbed here" if missing else "")
+            )
+            if len(held) < 2 or len(held) == len(keys):
+                print(f"!!!! {line}: the named held-out set leaves no usable split, skipping")
+                continue
         train = _only(data, line, [k for k in keys if k not in held])
         test = _only(data, line, sorted(held, key=str))
 

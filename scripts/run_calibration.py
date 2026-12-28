@@ -39,6 +39,7 @@ import argparse
 import dataclasses
 import gc
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -207,6 +208,16 @@ def main() -> int:
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
     configure_logging()
+
+    # A job killed by the memory limit prints nothing about where it was. Setting
+    # GENEFLOW_TRACE_STACKS=30 dumps this process's stack to stderr every thirty seconds, so a run
+    # that dies silently still says which line it died on. Off unless asked for.
+    if os.environ.get("GENEFLOW_TRACE_STACKS"):
+        import faulthandler
+
+        faulthandler.dump_traceback_later(
+            float(os.environ["GENEFLOW_TRACE_STACKS"]), repeat=True, exit=False
+        )
 
     specs = [
         dataclasses.replace(

@@ -81,6 +81,27 @@ else
     --context vcc2025:H1 --max-control-cells 20000 --out "$DETECT"
 fi
 
+# ------------------------------------------------ node2vec, as a second frozen vector
+# string64.npz has NO provenance file: the tree calls it node2vec over STRING v12 at combined 400
+# and nothing beside the asset says so. A node2vec embedding of a graph whose channels, threshold,
+# dimension and seed we chose is the control that makes the comparison interpretable -- if it
+# behaves like string64 then the asset is what the tree claims and the channel difference is the
+# whole story; if it does not, something else about that file matters. It is unsupervised, so the
+# walks see the graph and nothing else and there is no leak surface.
+N2V=$D/string_clean_n2v64.npz
+N2VE=$D/string_clean_n2v64_expressed.npz
+if [ -f "$N2V" ]; then echo "have $N2V"; else
+  echo "===== node2vec on the clean graph ====="
+  $P scripts/embed_node2vec.py --links "$LINKS" --info "$INFO" \
+    --channels experimental database --min-score 700 --dim 64 --seed 0 --out "$N2V"
+fi
+if [ -f "$N2VE" ]; then echo "have $N2VE"; else
+  echo "===== node2vec on the expressed-only clean graph ====="
+  $P scripts/embed_node2vec.py --links "$LINKS" --info "$INFO" \
+    --channels experimental database --min-score 700 --dim 64 --seed 0 \
+    --expressed "$DETECT" --expressed-context vcc2025:H1 --min-detection 0.05 --out "$N2VE"
+fi
+
 GRAPH="--string-links $LINKS --string-info $INFO --string-channels experimental database --string-min-score 700"
 COMMON="--target-genes $PANEL --layers string_clean=$CLEAN --folds 5 --inner-folds 3 --ridge-grid 0.01 1 100 10000 --arm-grid graph_neighbour=0.1,0.5,2,10 --arm-grid graph_net=0"
 GNN="--gnn-node-features embedding --gnn-out-dim 64 --gnn-hidden-dim 64 --gnn-layers 2 --gnn-dropout 0.1 --gnn-weight-decay 0.01 --gnn-max-epochs 400 --gnn-patience 40"
@@ -102,5 +123,21 @@ for HOPS in 1 2; do
       --out "$OUT/expressed${DET}_${HOPS}hop.json"
   done
 done
+
+# ----------------------------------------- the frozen vectors beside each other
+# One invocation so the panel is the intersection of all four layers and no arm is charged for a
+# fallback the others did not pay. graph_neighbour comes along once as the parameter-free
+# reference; it reads the graph, not any of these embeddings, and is labelled as such in the output.
+echo "===== string64, spectral-clean, node2vec-clean and node2vec-expressed, one panel ====="
+$P scripts/run_effects_fit.py "$EFFECTS" \
+  --target-genes "$PANEL" \
+  --layers string=$V/derived/string64.npz string_clean=$CLEAN \
+           n2v_clean=$N2V n2v_expressed=$N2VE \
+  --kinds mean_effect linear bilinear graph_neighbour \
+  --common-panel-across-layers \
+  --folds 5 --inner-folds 3 --ridge-grid 0.01 1 100 10000 \
+  --arm-grid graph_neighbour=0.1,0.5,2,10 \
+  $GRAPH \
+  --out "$OUT/frozen_vectors.json"
 
 echo "===== done ====="

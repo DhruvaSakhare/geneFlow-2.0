@@ -571,3 +571,57 @@ def test_restrict_to_leaves_the_neighbour_arm_reading_fewer_neighbours() -> None
         pruned.effect_for("TARGET"),
         bias + 0.9 * (effects["EXPRESSED"] - bias) / 0.91,
     )
+
+
+# ------------------------------------------------------------- node2vec
+
+
+def test_node2vec_walks_stay_on_the_graph() -> None:
+    """Every step of a walk must be an actual neighbour of the step before it."""
+    from scripts.embed_node2vec import build_walks
+
+    n = 6
+    edges = [(i, i + 1) for i in range(n - 1)] + [(i + 1, i) for i in range(n - 1)]
+    neighbours = [
+        np.array([b for a, b in edges if a == i], dtype=np.int64) for i in range(n)
+    ]
+    weights = [np.ones(len(x)) for x in neighbours]
+    walks = build_walks(n, neighbours, weights, 2, 8, 1.0, 1.0, np.random.default_rng(0))
+    assert walks.shape == (n * 2, 8)
+    for walk in walks:
+        for a, b in zip(walk[:-1], walk[1:], strict=True):
+            assert b in neighbours[a] or b == a  # a == a only where a short walk was padded
+
+
+def test_node2vec_isolated_node_is_marked_not_embedded() -> None:
+    """A node with no edge gets a walk that stays put, so its vector says nothing about the graph
+    and it must be reported as uncovered rather than handed to an arm as a measured feature.
+    """
+    from scripts.embed_node2vec import build_walks
+
+    neighbours = [np.array([1], dtype=np.int64), np.array([0], dtype=np.int64), np.array([], dtype=np.int64)]
+    weights = [np.ones(1), np.ones(1), np.zeros(0)]
+    walks = build_walks(3, neighbours, weights, 1, 5, 1.0, 1.0, np.random.default_rng(0))
+    isolated = [w for w in walks if w[0] == 2]
+    assert len(isolated) == 1
+    assert set(isolated[0].tolist()) == {2}
+
+
+def test_node2vec_embeds_two_components_apart() -> None:
+    """The end-to-end check: genes in one clique must come out more similar to each other than to
+    the other clique's, or the embedding is not carrying the graph.
+    """
+    from scripts.embed_node2vec import build_walks, skipgram
+
+    left, right = [0, 1, 2, 3], [4, 5, 6, 7]
+    pairs = [(a, b) for g in (left, right) for a in g for b in g if a != b]
+    neighbours = [
+        np.array([b for a, b in pairs if a == i], dtype=np.int64) for i in range(8)
+    ]
+    weights = [np.ones(len(x)) for x in neighbours]
+    walks = build_walks(8, neighbours, weights, 20, 10, 1.0, 1.0, np.random.default_rng(0))
+    emb = skipgram(walks, 8, 16, window=3, negatives=3, epochs=30, lr=0.05, seed=0)
+    emb = emb / np.maximum(np.linalg.norm(emb, axis=1, keepdims=True), 1e-12)
+    within = np.mean([emb[0] @ emb[1], emb[1] @ emb[2], emb[4] @ emb[5], emb[5] @ emb[6]])
+    across = np.mean([emb[0] @ emb[4], emb[1] @ emb[5], emb[2] @ emb[6]])
+    assert within > across

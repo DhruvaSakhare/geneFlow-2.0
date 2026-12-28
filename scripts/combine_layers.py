@@ -57,6 +57,16 @@ def main() -> int:
         action="store_true",
         help="concatenate raw, which makes one ridge penalty act unequally across the layers",
     )
+    parser.add_argument(
+        "--equalise-blocks",
+        action="store_true",
+        help="after standardising, divide each layer by the square root of its width, so every "
+        "layer contributes the same TOTAL variance to the design rather than a share "
+        "proportional to how many columns it brought. Standardising alone equalises the scale of "
+        "each column and not of each layer: a 960-wide ESM-C block beside a 64-wide STRING block "
+        "supplies fifteen times the variance, so a combined arm could beat a single one purely "
+        "on width. Run it both ways -- if the ordering only holds one way, width was the finding.",
+    )
     args = parser.parse_args()
     configure_logging()
 
@@ -88,6 +98,8 @@ def main() -> int:
             # turn it into NaN and poison every downstream fit.
             scale[scale == 0] = 1.0
             block = (block - centre) / scale
+        if args.equalise_blocks:
+            block = block / np.sqrt(block.shape[1])
         blocks.append(block.astype(np.float32))
 
     emb = np.concatenate(blocks, axis=1)
@@ -103,6 +115,7 @@ def main() -> int:
                 {
                     "layers": {name: widths[name] for name in parts},
                     "standardised": not args.no_standardise,
+                    "equalised_blocks": args.equalise_blocks,
                     "coverage": "intersection of the constituent layers",
                 }
             )

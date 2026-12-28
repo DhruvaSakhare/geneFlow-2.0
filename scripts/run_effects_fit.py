@@ -110,6 +110,24 @@ def main() -> int:
         "perturbations the mean carries what a layer would say, so a layer should start to win "
         "only once training is scarce, as it is for H1 with 240 rows.",
     )
+    parser.add_argument(
+        "--ridge-grid",
+        nargs="+",
+        type=float,
+        default=None,
+        help="candidate penalties. With more than one, the penalty is chosen by an INNER "
+        "cross-validation over the TRAINING perturbations only -- the held-out set is never "
+        "scored at a penalty that was not already fixed. This exists because the penalty was "
+        "fixed at 1 and never tuned, and concatenating layers changes the effective "
+        "dimensionality, so one shared fixed penalty would not be neutral between an arm over 64 "
+        "features and the same arm over a thousand.",
+    )
+    parser.add_argument(
+        "--inner-folds",
+        type=int,
+        default=3,
+        help="folds of the inner penalty selection, over training perturbations only",
+    )
     parser.add_argument("--folds", type=int, default=1)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", default=None)
@@ -255,11 +273,6 @@ def main() -> int:
             float(np.mean(baseline)),
             len(baseline),
         )
-    train = _population(
-        effects[[index[t] for t in train_names]], train_names, genes, baseline
-    )
-    test = _population(effects[[index[t] for t in test_names]], test_names, genes, baseline)
-
     layers: dict[str, dict[str, np.ndarray]] = {}
     for item in args.layers:
         if "=" not in item:
@@ -308,71 +321,128 @@ def main() -> int:
             for fold in range(args.folds)
         ]
 
+    def _cfg(penalty: float) -> dict[str, dict[str, object]]:
+        """Arm options at one penalty. The bilinear arm calls it `ridge`, the linear one `alpha`,
+        and they are the same quantity: the coefficient on the identity added to the Gram."""
+        return {
+            "bilinear": {"fallback": "bias", "ridge": float(penalty)},
+            "linear": {"fallback": "global", "alpha": float(penalty)},
+            "mean_effect": {"per_line": True},
+        }
+
+    def _score(
+        fit_names: list[str],
+        score_names: list[str],
+        features: dict[str, np.ndarray],
+        penalty: float,
+    ) -> dict[str, float]:
+        """delta_pearson per arm, fitting on one set of perturbations and scoring on another."""
+        scored = run_baselines(
+            _population(
+                effects[[index[t] for t in fit_names]], fit_names, genes, baseline
+            ),
+            _population(
+                effects[[index[t] for t in score_names]], score_names, genes, baseline
+            ),
+            LINE,
+            cfg=_cfg(penalty),
+            gene_features=features,
+            kinds=tuple(args.kinds),
+            target_genes=sorted(score_names),
+            n_cells=1,
+            top_k=50,
+            seed=args.seed,
+        )
+        out = {
+            arm: float(metrics.get("delta_pearson", np.nan))
+            for arm, metrics in scored.items()
+        }
+        del scored
+        return out
+
+    def _select_penalty(
+        pool: list[str], features: dict[str, np.ndarray]
+    ) -> dict[str, float]:
+        """Choose each arm's penalty by cross-validation INSIDE ``pool``.
+
+        ``pool`` is the fold's training perturbations and nothing else, so no held-out effect
+        enters the choice. Returns one penalty per arm: the arms have different effective
+        dimensionalities at the same feature width -- the bilinear one regularises a rank-10
+        basis as well as the embedding -- so forcing them to share a value would hand one of them
+        a penalty chosen for the other.
+        """
+        grid = args.ridge_grid or [1.0]
+        if len(grid) == 1:
+            return dict.fromkeys(args.kinds, float(grid[0]))
+        slots = np.random.default_rng(args.seed + 991).permutation(len(pool)) % args.inner_folds
+        per_penalty: dict[float, dict[str, list[float]]] = {}
+        for penalty in grid:
+            for inner in range(args.inner_folds):
+                fit_names = [n for n, s_ in zip(pool, slots, strict=True) if s_ != inner]
+                score_names = [n for n, s_ in zip(pool, slots, strict=True) if s_ == inner]
+                if len(fit_names) < 2 or not score_names:
+                    continue
+                for arm, value in _score(fit_names, score_names, features, penalty).items():
+                    per_penalty.setdefault(penalty, {}).setdefault(arm, []).append(value)
+        chosen: dict[str, float] = {}
+        for arm in args.kinds:
+            scores = {
+                penalty: float(np.mean(rows[arm]))
+                for penalty, rows in per_penalty.items()
+                if rows.get(arm) and np.isfinite(np.mean(rows[arm]))
+            }
+            chosen[arm] = max(scores, key=scores.get) if scores else float(grid[0])
+        return chosen
+
     results: dict[str, dict] = {}
     for name, features in layers.items():
         covered = sum(1 for t in test_names if t in features)
         logger.info("%s covers %d of %d held-out genes", name, covered, len(test_names))
         per_fold: dict[str, list[float]] = {}
+        picked: dict[str, list[float]] = {}
         for fold_names in _folds(train_names):
-            fold_train = _population(
-                effects[[index[t] for t in fold_names]], fold_names, genes, baseline
+            # Selected inside the fold, not once over all of the training rows: a penalty chosen
+            # on rows that a later fold does not see would make the fold spread understate how
+            # much the answer depends on the training set, which is the one thing it measures.
+            penalties = _select_penalty(fold_names, features)
+            for arm, value in penalties.items():
+                picked.setdefault(arm, []).append(value)
+            # One call per distinct penalty, each reporting only the arms that chose it.
+            for penalty in sorted(set(penalties.values())):
+                wanted = [a for a, p_ in penalties.items() if p_ == penalty]
+                scored = _score(fold_names, test_names, features, penalty)
+                for arm in wanted:
+                    if arm in scored:
+                        per_fold.setdefault(arm, []).append(scored[arm])
+        for arm, values in per_fold.items():
+            spread = float(np.std(values)) if len(values) > 1 else float("nan")
+            chosen = picked.get(arm, [])
+            where = (
+                f" penalty {np.mean(chosen):g}"
+                + (f" (varies {min(chosen):g}-{max(chosen):g})" if len(set(chosen)) > 1 else "")
+                if chosen
+                else ""
             )
-            fold_scored = run_baselines(
-                fold_train,
-                test,
-                LINE,
-                cfg={
-                    "bilinear": {"fallback": "bias"},
-                    "linear": {"fallback": "global"},
-                    "mean_effect": {"per_line": True},
-                },
-                gene_features=features,
-                kinds=tuple(args.kinds),
-                target_genes=sorted(test_names),
-                n_cells=1,
-                top_k=50,
-                seed=args.seed,
-            )
-            for arm, metrics in fold_scored.items():
-                per_fold.setdefault(arm, []).append(float(metrics.get("delta_pearson", np.nan)))
-            del fold_scored
-        if args.folds > 1:
-            for arm, values in per_fold.items():
-                print(
-                    f"{name:>8} | {arm}: delta_pearson={np.mean(values):.4f} "
-                    f"+/- {np.std(values):.4f} over {len(values)} folds"
-                )
-            results[name] = {
-                arm: {"delta_pearson": float(np.mean(v)), "fold_sd": float(np.std(v))}
-                for arm, v in per_fold.items()
-            }
-            continue
-
-        scored = run_baselines(
-            train,
-            test,
-            LINE,
-            cfg={
-                "bilinear": {"fallback": "bias"},
-                "linear": {"fallback": "global"},
-                "mean_effect": {"per_line": True},
-            },
-            gene_features=features,
-            kinds=tuple(args.kinds),
-            target_genes=sorted(test_names),
-            n_cells=1,
-            top_k=50,
-            seed=args.seed,
-        )
-        results[name] = {
-            arm: {k: float(v) for k, v in metrics.items() if np.isscalar(v) or np.ndim(v) == 0}
-            for arm, metrics in scored.items()
-        }
-        for arm, metrics in scored.items():
             print(
-                f"{name:>8} | {arm}: delta_pearson={metrics.get('delta_pearson', float('nan')):.4f}"
+                f"{name:>20} | {arm}: delta_pearson={np.mean(values):.4f} "
+                f"+/- {spread:.4f} over {len(values)} folds{where}"
             )
-        del scored
+        results[name] = {
+            arm: {
+                "delta_pearson": float(np.mean(v)),
+                "fold_sd": float(np.std(v)) if len(v) > 1 else None,
+                "n_folds": len(v),
+                "penalty_mean": float(np.mean(picked[arm])) if picked.get(arm) else None,
+                "penalty_per_fold": [float(x) for x in picked.get(arm, [])],
+            }
+            for arm, v in per_fold.items()
+        }
+        results[name]["_coverage"] = {
+            "held_out_covered": covered,
+            "held_out_total": len(test_names),
+            "layer_genes": len(features),
+            "dims": int(next(iter(features.values())).shape[0]) if features else 0,
+        }
 
     if args.out:
         Path(args.out).write_text(

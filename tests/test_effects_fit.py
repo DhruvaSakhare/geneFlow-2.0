@@ -360,3 +360,144 @@ def test_max_train_caps_training_and_samples_rather_than_truncating(tmp_path: Pa
     assert "training set capped to 15 perturbations" in combined
     # The held-out side is untouched by the cap, so the comparison stays on the same genes.
     assert "10 held out" in combined
+
+
+# ---------------------------------------------------------------- penalty selection
+
+
+def _tiny_run(tmp_path: Path, n: int = 40, dims: int = 6, seed: int = 3):
+    """An effects file plus a layer that genuinely predicts it, so a penalty can matter."""
+    rng = np.random.default_rng(seed)
+    genes = [f"G{j}" for j in range(10)]
+    targets = [f"T{i}" for i in range(n)]
+    emb = rng.normal(size=(n, dims)).astype(np.float32)
+    weights = rng.normal(size=(dims, 10))
+    effects = (emb @ weights + rng.normal(scale=0.3, size=(n, 10))).astype(np.float32)
+
+    effects_path = tmp_path / "e.npz"
+    np.savez_compressed(
+        effects_path,
+        effects=effects,
+        targets=np.asarray(targets),
+        genes=np.asarray(genes),
+        n_cells=np.full(n, 500),
+    )
+    layer_path = tmp_path / "l.npz"
+    np.savez_compressed(
+        layer_path, genes=np.asarray(targets), emb=emb, have=np.ones(n, dtype=bool)
+    )
+    held = tmp_path / "h.json"
+    held.write_text(json.dumps(targets[:10]))
+    return effects_path, layer_path, held
+
+
+def test_a_single_penalty_is_used_as_given(tmp_path: Path) -> None:
+    effects_path, layer_path, held = _tiny_run(tmp_path)
+    out = tmp_path / "o.json"
+    result = subprocess.run(
+        [
+            sys.executable, "scripts/run_effects_fit.py", str(effects_path),
+            "--target-genes", str(held), "--layers", f"l={layer_path}",
+            "--kinds", "linear", "--ridge-grid", "7", "--folds", "2", "--out", str(out),
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr[-2500:]
+    written = json.loads(out.read_text())["results"]["l"]["linear"]
+    assert written["penalty_per_fold"] == [7.0, 7.0]
+
+
+def test_the_penalty_is_chosen_inside_the_training_rows_only(tmp_path: Path) -> None:
+    """The selection must never see a held-out effect, or the margin it produces is circular.
+
+    Asserted by construction rather than by inspection: the held-out rows are replaced with
+    nonsense AFTER the file is written for the reference run, so if the choice depended on them
+    at all the chosen penalties would move. They do not.
+    """
+    effects_path, layer_path, held = _tiny_run(tmp_path)
+    grid = ["0.01", "1", "100", "10000"]
+    first = tmp_path / "a.json"
+    result = subprocess.run(
+        [
+            sys.executable, "scripts/run_effects_fit.py", str(effects_path),
+            "--target-genes", str(held), "--layers", f"l={layer_path}",
+            "--kinds", "linear", "bilinear", "--ridge-grid", *grid,
+            "--folds", "2", "--inner-folds", "2", "--out", str(first),
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr[-3000:]
+    chosen = json.loads(first.read_text())["results"]["l"]
+    assert set(chosen["linear"]["penalty_per_fold"]) <= {0.01, 1.0, 100.0, 10000.0}
+
+    with np.load(effects_path, allow_pickle=False) as handle:
+        stored = {k: handle[k] for k in handle.files}
+    held_names = set(json.loads(held.read_text()))
+    rows = [i for i, t in enumerate(stored["targets"]) if str(t) in held_names]
+    assert rows
+    stored["effects"] = stored["effects"].copy()
+    stored["effects"][rows] = np.random.default_rng(99).normal(
+        scale=50.0, size=(len(rows), stored["effects"].shape[1])
+    )
+    second_path = tmp_path / "e2.npz"
+    np.savez_compressed(second_path, **stored)
+
+    second = tmp_path / "b.json"
+    result = subprocess.run(
+        [
+            sys.executable, "scripts/run_effects_fit.py", str(second_path),
+            "--target-genes", str(held), "--layers", f"l={layer_path}",
+            "--kinds", "linear", "bilinear", "--ridge-grid", *grid,
+            "--folds", "2", "--inner-folds", "2", "--out", str(second),
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr[-3000:]
+    after = json.loads(second.read_text())["results"]["l"]
+    for arm in ("linear", "bilinear"):
+        assert (
+            chosen[arm]["penalty_per_fold"] == after[arm]["penalty_per_fold"]
+        ), f"{arm}: the held-out effects changed the chosen penalty, so selection is leaking"
+    # ...and the SCORES must move, or the held-out rows were not being scored either.
+    assert chosen["linear"]["delta_pearson"] != after["linear"]["delta_pearson"]
+
+
+def test_each_arm_may_choose_its_own_penalty(tmp_path: Path) -> None:
+    """The arms regularise different things, so one shared value would be chosen for one of them."""
+    effects_path, layer_path, held = _tiny_run(tmp_path, n=60, dims=8, seed=11)
+    out = tmp_path / "o.json"
+    result = subprocess.run(
+        [
+            sys.executable, "scripts/run_effects_fit.py", str(effects_path),
+            "--target-genes", str(held), "--layers", f"l={layer_path}",
+            "--kinds", "linear", "bilinear", "--ridge-grid", "0.001", "1", "1000",
+            "--folds", "1", "--inner-folds", "3", "--out", str(out),
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr[-3000:]
+    written = json.loads(out.read_text())["results"]["l"]
+    assert written["linear"]["penalty_mean"] is not None
+    assert written["bilinear"]["penalty_mean"] is not None
+
+
+def test_coverage_is_recorded_beside_every_layer(tmp_path: Path) -> None:
+    """A combined layer covers fewer genes than its parts, so the count has to travel with it."""
+    effects_path, layer_path, held = _tiny_run(tmp_path)
+    out = tmp_path / "o.json"
+    result = subprocess.run(
+        [
+            sys.executable, "scripts/run_effects_fit.py", str(effects_path),
+            "--target-genes", str(held), "--layers", f"l={layer_path}",
+            "--kinds", "mean_effect", "--out", str(out),
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr[-2500:]
+    coverage = json.loads(out.read_text())["results"]["l"]["_coverage"]
+    assert coverage == {
+        "held_out_covered": 10,
+        "held_out_total": 10,
+        "layer_genes": 40,
+        "dims": 6,
+    }

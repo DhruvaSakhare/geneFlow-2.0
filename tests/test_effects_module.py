@@ -155,3 +155,75 @@ def test_the_control_profile_is_stored_beside_the_effects(tmp_path) -> None:
     )
     assert stored["control_mean"] == pytest.approx([3.0, 3.0, 3.0])
     assert list(stored["genes"]) == GENES
+
+
+# --------------------------------------------------------------------------------------------
+# The batchwise accumulator must agree with the group-sums writer EXACTLY. It exists only because
+# X-Atlas spreads each target over a median of 80 batches, which would cost 44 GB of group sums at
+# the 4,000-gene panel; it is not a different definition and these tests are what says so.
+
+
+def _batchwise(tmp_path, groups, *, halves=False, min_cells=1, name="bw.npz"):
+    from geneflow.data.effects import BatchwiseEffects
+
+    acc = BatchwiseEffects(
+        n_genes=len(GENES), control_label="NTC", halves=halves, min_cells=min_cells,
+        dtype=np.float64,
+    )
+    by_batch: dict[str, list] = {}
+    for target, batch, cells in groups:
+        by_batch.setdefault(batch, []).append((target, cells))
+    for batch in by_batch:
+        for target, cells in by_batch[batch]:
+            for cell in cells:
+                acc.add(target, np.asarray(cell, dtype=np.float64))
+        acc.finish_batch()
+    out = tmp_path / name
+    acc.write(str(out), GENES)
+    return np.load(out, allow_pickle=False)
+
+
+@pytest.mark.parametrize("halves", [False, True])
+def test_the_batchwise_accumulator_agrees_with_the_group_sums_writer(tmp_path, halves) -> None:
+    groups = [
+        ("NTC", "b1", [[1.0, 2.0, 3.0], [3.0, 4.0, 5.0], [5.0, 6.0, 7.0]]),
+        ("G1", "b1", [[9.0, 1.0, 1.0], [7.0, 3.0, 1.0]]),
+        ("G2", "b1", [[2.0, 2.0, 2.0]]),
+        ("NTC", "b2", [[0.0, 0.0, 0.0], [2.0, 2.0, 2.0]]),
+        ("G1", "b2", [[4.0, 4.0, 4.0], [6.0, 6.0, 6.0], [8.0, 8.0, 8.0]]),
+        ("G2", "b2", [[1.0, 0.0, 1.0], [3.0, 0.0, 3.0]]),
+    ]
+    reference = _write(tmp_path, groups, halves=halves, name="ref.npz")
+    streamed = _batchwise(tmp_path, groups, halves=halves)
+    assert list(streamed["targets"]) == list(reference["targets"])
+    assert streamed["effects"] == pytest.approx(reference["effects"], abs=1e-6)
+    assert list(streamed["n_cells"]) == list(reference["n_cells"])
+    assert list(streamed["n_batches"]) == list(reference["n_batches"])
+    assert streamed["control_mean"] == pytest.approx(reference["control_mean"], abs=1e-6)
+    if halves:
+        for which in (0, 1):
+            key = f"effects_half{which}"
+            assert streamed[key] == pytest.approx(reference[key], abs=1e-6)
+
+
+def test_the_batchwise_accumulator_also_skips_a_batch_without_controls(tmp_path) -> None:
+    groups = [
+        ("NTC", "b1", [[2.0, 2.0, 2.0]]),
+        ("G1", "b1", [[5.0, 0.0, 0.0]]),
+        ("G1", "b2", [[100.0, 0.0, 0.0]]),
+    ]
+    reference = _write(tmp_path, groups, name="ref2.npz")
+    streamed = _batchwise(tmp_path, groups, name="bw2.npz")
+    assert streamed["effects"] == pytest.approx(reference["effects"], abs=1e-6)
+    assert list(streamed["n_batches"]) == [1]
+
+
+def test_the_batchwise_accumulator_refuses_to_write_a_batch_it_has_not_reduced(tmp_path) -> None:
+    """A forgotten finish_batch would silently drop the last file's cells."""
+    from geneflow.data.effects import BatchwiseEffects
+
+    acc = BatchwiseEffects(n_genes=len(GENES), control_label="NTC")
+    acc.add("NTC", np.ones(len(GENES)))
+    acc.add("G1", np.ones(len(GENES)))
+    with pytest.raises(RuntimeError, match="finish_batch"):
+        acc.write(str(tmp_path / "x.npz"), GENES)

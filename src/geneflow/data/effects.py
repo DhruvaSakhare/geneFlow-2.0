@@ -156,3 +156,154 @@ def write_effects_npz(
     )
     logger.info("wrote %s", out)
     return 0
+
+
+class BatchwiseEffects:
+    """Accumulate the same effects one batch at a time, holding no per-group matrix.
+
+    ``write_effects_npz`` needs one row of sums per (target, batch) group, which is fine for a
+    dataset where a perturbation lives in one batch. X-Atlas is not that dataset: each target's
+    cells are spread over a median of 80 of the 109 batches, giving 1,369,744 groups on HCT116
+    alone -- 44 GB of sums at the 4,000-gene panel and 423 GB over the full gene axis.
+
+    The way out is that each X-Atlas parquet file IS one batch, so a batch can be reduced and
+    thrown away before the next is read. Within a batch this holds sums per target; at
+    ``finish_batch`` it forms that batch's control mean, subtracts it from each target's mean, and
+    adds the difference into one running row per target. Memory is then one row per target rather
+    than one per target per batch.
+
+    The rule is identical to ``write_effects_npz``: a target's effect is the mean over the batches
+    carrying both its cells and controls of (its mean in that batch - the control mean in that
+    batch), and a batch with no controls contributes nothing rather than being pooled. Identical is
+    a claim worth testing rather than asserting, so ``tests/test_effects_module.py`` runs both over
+    the same cells and requires the same numbers.
+    """
+
+    def __init__(
+        self,
+        *,
+        n_genes: int,
+        control_label: str,
+        halves: bool = False,
+        min_cells: int = 1,
+        dtype: type = np.float32,
+    ) -> None:
+        self.n_genes = n_genes
+        self.control_label = control_label
+        self.halves = halves
+        self.min_cells = min_cells
+        self.dtype = dtype
+        self._batch: dict[str, np.ndarray] = {}
+        self._batch_counts: dict[str, int] = {}
+        self._seen: dict[str, int] = {}
+        self.totals: dict[str, np.ndarray] = {}
+        self.half_totals: list[dict[str, np.ndarray]] = [{}, {}]
+        self.batches: dict[str, int] = {}
+        self.half_batches: list[dict[str, int]] = [{}, {}]
+        self.cells: dict[str, int] = {}
+        self.control_means: list[np.ndarray] = []
+
+    def add(self, target: str, row: np.ndarray) -> None:
+        """Add one cell. Halves alternate by arrival within a target, as position does elsewhere."""
+        slot = self._batch.get(target)
+        if slot is None:
+            slot = np.zeros((2, self.n_genes), dtype=np.float64)
+            self._batch[target] = slot
+            self._batch_counts[target] = 0
+            self._seen[target] = 0
+        half = self._seen[target] % 2 if self.halves else 0
+        slot[half] += row
+        self._batch_counts[target] += 1
+        self._seen[target] += 1
+
+    def finish_batch(self) -> bool:
+        """Reduce the batch just read. Returns whether it carried usable controls."""
+        counts = self._batch_counts
+        control = self._batch.get(self.control_label)
+        usable = control is not None and counts.get(self.control_label, 0) >= self.min_cells
+        if usable:
+            n = counts[self.control_label]
+            control_mean = control.sum(axis=0) / n
+            self.control_means.append(control_mean.astype(np.float32))
+            half_control = [
+                control[0] / max((n + 1) // 2, 1),
+                control[1] / max(n // 2, 1),
+            ]
+            for target, sums in self._batch.items():
+                if target == self.control_label or counts[target] < self.min_cells:
+                    continue
+                mean = sums.sum(axis=0) / counts[target]
+                if target not in self.totals:
+                    self.totals[target] = np.zeros(self.n_genes, dtype=self.dtype)
+                    self.batches[target] = 0
+                    self.cells[target] = 0
+                self.totals[target] += (mean - control_mean).astype(self.dtype)
+                self.batches[target] += 1
+                self.cells[target] += counts[target]
+                if self.halves:
+                    for which in (0, 1):
+                        got = (counts[target] + 1) // 2 if which == 0 else counts[target] // 2
+                        if got < 1 or (which == 0 and n < 1) or (which == 1 and n // 2 < 1):
+                            continue
+                        store = self.half_totals[which]
+                        if target not in store:
+                            store[target] = np.zeros(self.n_genes, dtype=self.dtype)
+                            self.half_batches[which][target] = 0
+                        store[target] += (sums[which] / got - half_control[which]).astype(
+                            self.dtype
+                        )
+                        self.half_batches[which][target] += 1
+        self._batch = {}
+        self._batch_counts = {}
+        self._seen = {}
+        return usable
+
+    def write(self, out: str, genes: list[str]) -> int:
+        """Write the same npz ``write_effects_npz`` writes."""
+        if self._batch:
+            raise RuntimeError("finish_batch was not called for the last batch")
+        names = sorted(t for t, n in self.batches.items() if n)
+        if not names:
+            raise SystemExit("no target had a batch carrying both its cells and controls")
+        effects = np.stack(
+            [(self.totals[t] / self.batches[t]).astype(np.float32) for t in names]
+        )
+        behind = np.asarray([self.cells[t] for t in names])
+        per_batch = np.asarray([self.batches[t] for t in names])
+        print(f"\n{len(names)} targets with effects")
+        print(
+            f"cells behind each effect: median {int(np.median(behind))}, "
+            f"min {behind.min()}, max {behind.max()}, {int(behind.sum())} used in total"
+        )
+        print(
+            f"batches behind each effect: median {int(np.median(per_batch))}, "
+            f"min {per_batch.min()}, max {per_batch.max()}"
+        )
+        extra: dict[str, np.ndarray] = {}
+        if self.halves:
+            for which in (0, 1):
+                rows = []
+                for target in names:
+                    n = self.half_batches[which].get(target, 0)
+                    rows.append(
+                        (self.half_totals[which][target] / n).astype(np.float32)
+                        if n
+                        else np.full(len(genes), np.nan, dtype=np.float32)
+                    )
+                extra[f"effects_half{which}"] = np.stack(rows)
+            both = np.isfinite(extra["effects_half0"]).all(axis=1) & np.isfinite(
+                extra["effects_half1"]
+            ).all(axis=1)
+            print(f"both halves measurable for {int(both.sum())} of {len(names)} targets")
+        np.savez_compressed(
+            out,
+            **extra,
+            control_mean=np.mean(self.control_means, axis=0).astype(np.float32),
+            effects=effects,
+            targets=np.asarray(names),
+            genes=np.asarray(genes),
+            n_cells=behind,
+            n_batches=per_batch,
+        )
+        logger.info("wrote %s", out)
+        return 0

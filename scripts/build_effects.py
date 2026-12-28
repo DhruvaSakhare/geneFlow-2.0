@@ -223,18 +223,22 @@ def main() -> int:
             # The library sizes come from the same blocks when obs has no column for them, which
             # is why the full width is read rather than just the panel.
             panel_cols = np.asarray([var_col for _, var_col in columns])
-            if totals is None:
-                totals = np.zeros(len(targets), dtype=np.float64)
-                for start in range(0, len(targets), args.row_block):
-                    block = np.asarray(X[start : start + args.row_block], dtype=np.float64)
-                    totals[start : start + len(block)] = block.sum(axis=1)
+            # ONE pass. A block carries the library sizes of its own rows, so reading the file
+            # twice -- once to total and once to sum -- doubled the slowest part of the job for
+            # nothing. The first version did that, and with no per-block log in the totals pass it
+            # also looked like a job that had hung.
+            if totals is not None:
                 totals[totals <= 0] = 1.0
-                logger.info("library sizes summed from the matrix")
-            scale = args.target_sum / totals
             for start in range(0, len(targets), args.row_block):
                 block = np.asarray(X[start : start + args.row_block], dtype=np.float64)
                 rows = np.arange(start, start + len(block))
-                transformed = np.log1p(block[:, panel_cols] * scale[rows][:, None])
+                if totals is None:
+                    block_totals = block.sum(axis=1)
+                    block_totals[block_totals <= 0] = 1.0
+                else:
+                    block_totals = totals[rows]
+                block_scale = args.target_sum / block_totals
+                transformed = np.log1p(block[:, panel_cols] * block_scale[:, None])
                 for out_col in range(len(columns)):
                     sums[:, out_col] += np.bincount(
                         fine_of[rows], weights=transformed[:, out_col], minlength=n_fine

@@ -67,6 +67,15 @@ def main() -> int:
     parser.add_argument("--target-sum", type=float, default=1e4)
     parser.add_argument("--min-cells", type=int, default=2)
     parser.add_argument(
+        "--max-control-cells",
+        type=int,
+        default=0,
+        help="subsample the controls to this many cells in total, as the cell-based loader does. "
+        "The point is not thrift: a noisy control mean is subtracted from EVERY perturbation, so "
+        "it injects one shared component into every effect -- and a constant predicts a shared "
+        "component perfectly. This flag exists to measure how much of the floor that is.",
+    )
+    parser.add_argument(
         "--halves",
         action="store_true",
         help="also write two effects per perturbation from disjoint halves of its cells, each "
@@ -140,7 +149,39 @@ def main() -> int:
             len(np.unique(batches)),
         )
 
+        if args.max_control_cells:
+            # Drop control cells from the accounting entirely, so the kept ones are all that any
+            # effect is differenced against -- the same deficit the cell-based pipeline has.
+            control_rows = np.flatnonzero(targets == args.control_label)
+            if len(control_rows) > args.max_control_cells:
+                dropped = np.random.default_rng(0).permutation(control_rows)[
+                    args.max_control_cells :
+                ]
+                keep_mask = np.ones(len(targets), dtype=bool)
+                keep_mask[dropped] = False
+                logger.info(
+                    "controls subsampled from %d to %d cells",
+                    len(control_rows),
+                    args.max_control_cells,
+                )
+            else:
+                keep_mask = np.ones(len(targets), dtype=bool)
+        else:
+            keep_mask = None
+
         scale = args.target_sum / totals  # per cell, applied before log1p
+        if keep_mask is not None:
+            # Zero scale contributes nothing to a sum and the counts are recomputed below, so the
+            # dropped cells leave no trace rather than being averaged in with weight zero.
+            fine_of = np.where(keep_mask, fine_of, n_fine)
+            fine_of_padded = True
+            n_fine = n_fine + 1
+            fine_counts = np.bincount(fine_of, minlength=n_fine).astype(np.float64)[:-1]
+            counts = np.bincount(
+                np.where(keep_mask, group_of, n_groups), minlength=n_groups + 1
+            ).astype(np.float64)[:-1]
+        else:
+            fine_of_padded = False
 
         X = handle["X"]
         if dict(X.attrs).get("encoding-type") != "csc_matrix":
@@ -168,6 +209,10 @@ def main() -> int:
             if out_col % 500 == 0:
                 logger.info("  %d of %d panel genes", out_col, len(columns))
 
+    if fine_of_padded:
+        # Drop the bucket the excluded cells were sent to; it is not a group.
+        sums = sums[:-1]
+        n_fine -= 1
     fine_means = sums / np.maximum(fine_counts, 1.0)[:, None]
     if args.halves:
         # Fold the halves back together for the main effect, so the pooled answer is identical to

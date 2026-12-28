@@ -306,3 +306,43 @@ def test_the_two_halves_rest_on_disjoint_cells(tmp_path: Path) -> None:
             f"halves agree on G0 ({first} vs {second}), so they share cells"
         )
         assert float(got["n_cells"][0]) == 2, "both cells still sit behind the main effect"
+
+
+def test_subsampled_controls_change_the_effects_and_keep_the_counts_honest(
+    tmp_path: Path,
+) -> None:
+    """Dropped control cells must leave no trace: not averaged in, not counted.
+
+    The flag exists to reproduce the cell-based pipeline's control deficit, so if a dropped cell
+    still contributed with weight zero the comparison would measure nothing.
+    """
+    rng = np.random.default_rng(11)
+    genes = [f"G{i}" for i in range(4)]
+    # Many controls, deliberately varied, so keeping two of them gives a different control mean.
+    n_ctrl, n_pert = 40, 10
+    counts = np.vstack(
+        [
+            rng.poisson(20.0, (n_ctrl, len(genes))),
+            rng.poisson(5.0, (n_pert, len(genes))),
+        ]
+    ).astype(np.float32)
+    targets = ["NTC"] * n_ctrl + ["AAA"] * n_pert
+    batches = ["ch0"] * (n_ctrl + n_pert)
+
+    h5 = tmp_path / "s.h5ad"
+    _write_h5ad(h5, counts, targets, batches, genes)
+    panel_path = tmp_path / "p.json"
+    panel_path.write_text(json.dumps(genes))
+
+    full, thin = tmp_path / "full.npz", tmp_path / "thin.npz"
+    common = ("--batch-col", "channel", "--control-label", "NTC")
+    assert _run(h5, panel_path, full, *common).returncode == 0
+    assert _run(h5, panel_path, thin, *common, "--max-control-cells", "2").returncode == 0
+
+    with np.load(full, allow_pickle=False) as a, np.load(thin, allow_pickle=False) as b:
+        # The perturbed side is untouched, so the same cells sit behind the effect either way.
+        assert int(a["n_cells"][0]) == int(b["n_cells"][0]) == n_pert
+        # But the control mean differs, so the effect does too.
+        assert not np.allclose(a["effects"][0], b["effects"][0], atol=1e-3), (
+            "subsampling the controls left the effect unchanged, so the cells were still counted"
+        )

@@ -186,7 +186,36 @@ STRING beats DepMap in all four lines, by the most where anything moves at all (
    restoring the control profile changes nothing, by algebra, because the metric is computed on
    effects.
 
-## 7. Open, with the reason
+## 7. One decision for you: how to make the flow comparison like-for-like
+
+The flow model has never run on any of this, and it cannot be run against these numbers without new
+code. Two blockers. The prebuilt-effects path excludes it by construction — `BASELINE_KINDS` is
+`MODEL_KINDS` minus `geneflow` — and more fundamentally the flow objective needs cell populations,
+while the prebuilt files hold one mean vector per perturbation, so matching a point to a point is
+degenerate. Its own scorer, `score_checkpoint.py`, does compute `delta_pearson` over a named
+`--target-genes` list, so metric and gene set could match, but it needs a checkpoint trained on this
+regime and takes its control pool from the config's `max_control_cells`, 10,000 for KOLF2.1J.
+
+So the two sides currently cannot be placed beside each other, and there are two ways to fix that.
+
+**Option A — teach the scorer the full control pool.** More correct: the flow model is then measured
+against the same 0.0384 floor as everything else, and the depth at which it is scored is explicit.
+Costs new code in the evaluation path and a retrain.
+
+**Option B — re-run the closed-form arms at 10,000 controls.** Cheaper: no new code, and the arms are
+already built for prebuilt effects, so it is one sweep. But it meets the flow model at a control pool
+the sweep shows to be inflated, with the floor near 0.19 instead of 0.0384, so the comparison is
+like-for-like at a scale we know is wrong.
+
+I am not picking between these. A is the better measurement, B is the faster answer, and which is
+worth it depends on whether the flow number is wanted for the write-up or for a decision about the
+model.
+
+Whichever is chosen, two conditions carry over from the findings above. Score through the same scorer
+and the same held-out genes as the closed-form arms, and report the median cells behind each effect
+beside the score — at a depth where the ceiling sits under the floor, a tie means nothing.
+
+## 8. Open, with the reason
 
 - **No validation split exists.** `run_within_line.py` makes one split, train and held-out. The ridge
   penalty is fixed at 1 from a separate sweep and is not selected per line. No selection leakage, but
@@ -198,7 +227,6 @@ STRING beats DepMap in all four lines, by the most where anything moves at all (
   insufficient; the remaining candidates are line quality, batch structure and effect size.
 - **The ladder cannot be extended past 400 cells on this data.** A deeper line or pooled replicates
   would be needed to test where, or whether, the ceiling crosses the floor.
-- **The flow model has never run on any of this.** Every number in this file is a closed-form arm.
 - **Reader support covers three of the four lines' layouts** — CSC, dense and CSR, all now built; the
   gap is not readers but that nothing beyond KOLF2.1J has a depth ladder.
 - **H1's result rests on 60 held-out genes and 240 for training**, the smallest split in the study. The
@@ -209,7 +237,7 @@ STRING beats DepMap in all four lines, by the most where anything moves at all (
 - **The flow model has not run.** It was last in the order and the night went on the closed-form
   arms and on the control artefact.
 
-## 8. What cost the night, plainly
+## 9. What cost the night, plainly
 
 Jobs failed on: a missing attribute, a missing `PYTHONPATH`, a one-dataset config that made the gene
 axis six times *wider* rather than narrower, a wrong control label, guessed npz key names, and reading

@@ -48,4 +48,6 @@ exec "$ROOT/venv/bin/python" scripts/run_calibration.py "$CONFIG" \
     --gene-space "$PANEL" \
     --chunk-size "${CHUNK:-10000}" \
     ${PERTS:+--perturbations "$PERTS"} \
+    ${HOLD:+--held-out "$HOLD"} \
+    --seed "${SEED:-0}" \
     --out "$OUT"

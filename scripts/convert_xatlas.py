@@ -199,8 +199,8 @@ def main() -> int:
         return 0
 
     # ------------------------------------------------------------------ the conversion
-    if not args.out:
-        raise SystemExit("--out is required unless --validate-only")
+    if not args.out and not args.effects_out:
+        raise SystemExit("pass --out or --effects-out, unless --validate-only")
     if not genes:
         raise SystemExit(
             "--panel is required to convert: converting at full gene width is a 3.5 GB dense "

@@ -42,7 +42,11 @@ export PYTHONUNBUFFERED=1
 # this job refuses to start if the snapshot does not carry what the run needs.
 CODE="${CODE:-/work3/s225191/geneflow2/code}"
 cd "$CODE"
-export PYTHONPATH="$CODE:$PYTHONPATH"
+# $CODE/src comes FIRST because geneflow is installed into the venv as an editable pointing at
+# /work3/.../code/src. Without it a snapshot only overrides scripts/, and a change inside the
+# package silently keeps running from the shared tree -- which is the failure this guard exists to
+# stop, arriving by a different door.
+export PYTHONPATH="$CODE/src:$CODE:$PYTHONPATH"
 # Each option is checked in the FILE that has to carry it. Checking a list of files together
 # passes as soon as any one of them matches, which hides exactly the case that bit today: one
 # script reverted while its neighbour stayed current.

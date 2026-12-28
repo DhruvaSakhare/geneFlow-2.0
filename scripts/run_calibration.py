@@ -1,0 +1,359 @@
+#!/usr/bin/env python
+"""Is our benchmark flat, or is the metric blind? Miller et al.'s calibration, on our lines.
+
+Every conclusion in this project is blocked behind one question. Arm after arm ties the mean-effect
+floor, and we cannot say whether that is because gene knowledge genuinely adds nothing at this
+scale or because control-referenced delta Pearson — the metric all of it was measured on — cannot
+tell an informed prediction from an uninformative one. Miller et al. (bioRxiv 2025.10.20.683304)
+give a way to settle it that does not require believing either answer first: give the metric a
+negative control that knows nothing and a positive control that knows a great deal, and measure
+what fraction of the gap between them the metric realises.
+
+This script runs that measurement per cell line and then re-scores every arm we have through the
+metrics that survive it.
+
+What it prints, per line:
+
+1. **DRF per metric.** The calibration table. A metric near zero cannot support any claim on this
+   line, in either direction.
+2. **The controls' own scores**, so a DRF can be read against the numbers behind it.
+3. **Every arm on every metric**, with the negative and positive controls in the same table.
+
+Reading it. A line can fail in two different ways and they are told apart by looking across lines:
+if WMSE and NIR have a healthy DRF on a line while delta Pearson does not, the metric was the
+problem; if every metric has a near-zero DRF on that line, the line is underpowered and no metric
+will rescue it. Our own depth ladder predicts the second for KOLF2.1J and the X-Atlas lines and
+leaves H1 the only candidate for the first, so that is the prediction this run is testing.
+
+Usage::
+
+    python scripts/run_calibration.py configs/data/within_line.yaml \
+        --lines vcc2025:H1 kolf21j:KOLF2.1J \
+        --layers string=/work3/$USER/geneflow2/data/string64.npz \
+        --out /work3/$USER/geneflow2/results/calibration.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import gc
+import json
+from pathlib import Path
+
+import numpy as np
+import yaml
+
+from geneflow.data.gene_lists import read_gene_list
+from geneflow.data.harmonise import GeneSpacePolicy, build_gene_space
+from geneflow.data.loaders import dataset_feature_axis, load_populations
+from geneflow.data.multi import merge_populations
+from geneflow.data.registry import specs_from_config
+from geneflow.evaluation.calibration import aggregate, build_context
+from geneflow.models.predictor import PopulationData
+from geneflow.utils.logging import configure_logging, get_logger
+
+logger = get_logger("calibration_run")
+
+#: The order metrics are printed in: the three the paper found consistently calibrated first, then
+#: the two this project has been reporting, then the rest.
+METRIC_ORDER = [
+    "wmse",
+    "weighted_r2_deltactrl",
+    "nir",
+    "pearson_deltactrl",
+    "mse",
+    "weighted_r2_deltapert",
+    "pearson_deltapert",
+    "r2_deltactrl",
+    "mse_degs",
+    "pearson_deltactrl_degs",
+    "mae",
+    "wmae",
+    "r2_deltapert",
+]
+
+
+def _only(data: PopulationData, line: str, keys: list) -> PopulationData:
+    """One line's populations over the given perturbations, and nothing else.
+
+    Copied in spirit from ``run_within_line.py``: narrowing the control dict too is what stops a
+    per-line baseline silently falling back to another line's cells.
+    """
+    return PopulationData(
+        control={line: data.control[line]},
+        perturbed={key: data.perturbed[key] for key in keys},
+        feature_names=list(data.feature_names),
+        control_batch=(
+            {line: data.control_batch[line]}
+            if data.control_batch and line in data.control_batch
+            else None
+        ),
+        perturbed_batch=(
+            {key: data.perturbed_batch[key] for key in keys if key in data.perturbed_batch}
+            if data.perturbed_batch
+            else None
+        ),
+    )
+
+
+def _arm_profiles(
+    kind: str,
+    train: PopulationData,
+    test: PopulationData,
+    line: str,
+    genes: list[str],
+    features: dict[str, np.ndarray] | None,
+    seed: int,
+) -> dict[str, np.ndarray] | None:
+    """One arm's predicted expression profile per held-out gene, or None if it cannot be built.
+
+    The arms predict a *population*; the calibrated metrics want one profile. Taking the mean is
+    exact rather than lossy here, because every closed-form arm in this project builds its
+    population as a resampled control plus one effect vector — the population's spread is the
+    control's, which carries no information about the prediction.
+    """
+    from geneflow.baselines.factory import build_baseline
+    from geneflow.evaluation.predictions import evaluate_predictor
+    from geneflow.evaluation.report import _populations
+
+    try:
+        predictor = build_baseline(
+            kind,
+            {
+                "bilinear": {"fallback": "bias"},
+                "linear": {"fallback": "global"},
+                "mean_effect": {"per_line": True},
+            },
+            seed=seed,
+            gene_features=features,
+        )
+    except ValueError as error:
+        logger.warning("skipping %s: %s", kind, error)
+        return None
+
+    predicted_set, _ = evaluate_predictor(
+        predictor, train, test, line, target_genes=genes, n_cells=64
+    )
+    populations = _populations(predicted_set.target_genes, predicted_set.expression)
+    return {
+        gene: np.asarray(cells, dtype=np.float64).mean(axis=0)
+        for gene, cells in populations.items()
+        if gene in set(genes)
+    }
+
+
+def _format_table(rows: dict[str, dict[str, float]], metrics: list[str]) -> str:
+    """Metrics down the side, arms across the top."""
+    names = list(rows)
+    if not names:
+        return "  (nothing to show)"
+    width = max(len(m) for m in metrics) + 2
+    out = [f"  {'metric':<{width}}" + "".join(f"{name:>24}" for name in names)]
+    for metric in metrics:
+        if not any(metric in rows[name] for name in names):
+            continue
+        line = f"  {metric:<{width}}"
+        for name in names:
+            value = rows[name].get(metric, float("nan"))
+            line += f"{value:>24.4f}" if np.isfinite(value) else f"{'--':>24}"
+        out.append(line)
+    return "\n".join(out)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("config")
+    parser.add_argument("--lines", nargs="+", required=True, help="context:line, one per fit")
+    parser.add_argument("--layers", nargs="+", default=[], help="NAME=PATH")
+    parser.add_argument("--kinds", nargs="+", default=["mean_effect", "linear", "bilinear"])
+    parser.add_argument("--held-out-fraction", type=float, default=0.2)
+    parser.add_argument("--max-held-out", type=int, default=250)
+    parser.add_argument(
+        "--max-cells-per-group",
+        type=int,
+        default=200,
+        help="cells read per perturbation. The technical duplicate halves whatever this gives, "
+        "so a cap of 50 leaves 25 cells behind the positive control and the measurement is "
+        "mostly noise. Raise it as far as the line and the memory allow.",
+    )
+    parser.add_argument(
+        "--min-cells",
+        type=int,
+        default=12,
+        help="perturbations with fewer cells are dropped, as in the paper's own preprocessing",
+    )
+    parser.add_argument("--gene-space", default=None, help="a JSON gene list for the axis")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--out", default=None)
+    args = parser.parse_args()
+    configure_logging()
+
+    specs = [
+        dataclasses.replace(
+            spec,
+            read=dataclasses.replace(spec.read, max_cells_per_group=args.max_cells_per_group),
+        )
+        for spec in specs_from_config(yaml.safe_load(Path(args.config).read_text()))
+    ]
+    gene_space = list(
+        build_gene_space(
+            {spec.name: dataset_feature_axis(spec) for spec in specs},
+            policy=GeneSpacePolicy.INTERSECTION,
+        ).genes
+    )
+    if args.gene_space:
+        requested = read_gene_list(args.gene_space)
+        available = set(gene_space)
+        gene_space = [gene for gene in requested if gene in available]
+        if not gene_space:
+            raise SystemExit(f"none of {args.gene_space}'s genes are in the shared axis")
+    logger.info("gene axis: %d genes", len(gene_space))
+    data = merge_populations(load_populations(specs, gene_space=gene_space), specs)
+
+    layers: dict[str, dict[str, np.ndarray]] = {}
+    for item in args.layers:
+        if "=" not in item:
+            raise SystemExit(f"--layers takes NAME=PATH, got {item!r}")
+        name, _, path = item.partition("=")
+        with np.load(path, allow_pickle=False) as handle:
+            layers[name] = {
+                str(gene): handle["emb"][row]
+                for row, (gene, ok) in enumerate(
+                    zip(handle["genes"], handle["have"], strict=True)
+                )
+                if ok
+            }
+    if not layers:
+        layers = {"none": {}}
+
+    results: dict[str, dict] = {}
+    for line in args.lines:
+        keys = sorted((k for k in data.perturbed if k.cell_line == line), key=lambda k: str(k))
+        if len(keys) < 20:
+            print(f"\n!!!! {line}: only {len(keys)} perturbations, skipping")
+            continue
+
+        n_held = min(args.max_held_out, max(2, int(len(keys) * args.held_out_fraction)))
+        picked = np.random.default_rng(args.seed).choice(len(keys), size=n_held, replace=False)
+        held = {keys[i] for i in picked}
+        train = _only(data, line, [k for k in keys if k not in held])
+        test = _only(data, line, sorted(held, key=str))
+
+        # The vs-rest DEG reference is every perturbed cell in the line that this run holds, not
+        # only the held-out ones. With a few dozen held-out perturbations as the only reference,
+        # "differs from the other perturbations" would be a far weaker statement than intended.
+        reference = [np.asarray(cells) for cells in train.perturbed.values()] + [
+            np.asarray(cells) for cells in test.perturbed.values()
+        ]
+        context = build_context(
+            line,
+            {key.target_gene: np.asarray(cells) for key, cells in test.perturbed.items()},
+            {
+                key.target_gene: np.asarray(cells, dtype=np.float64).mean(axis=0)
+                for key, cells in train.perturbed.items()
+            },
+            np.asarray(test.control[line]),
+            list(test.feature_names),
+            reference=reference,
+            seed=args.seed,
+            min_cells=args.min_cells,
+        )
+        del reference
+        gc.collect()
+
+        depths = [p.n_cells for p in context.perturbations.values()]
+        significant = [p.n_significant for p in context.perturbations.values()]
+        print(
+            f"\n================ {line}: {context.n_train} training rows, "
+            f"{len(context.perturbations)} held out ({context.n_dropped} dropped), "
+            f"median {int(np.median(depths))} cells, "
+            f"median {int(np.median(significant))} significant genes ================"
+        )
+
+        drf = context.drf()
+        print("\n  -- DYNAMIC RANGE FRACTION (interpolated duplicate vs mean baseline) --")
+        width = max(len(m) for m in METRIC_ORDER) + 2
+        print(
+            f"  {'metric':<{width}}{'DRF mean':>12}{'DRF median':>12}"
+            f"{'positive':>14}{'negative':>14}  negative control"
+        )
+        for metric in METRIC_ORDER:
+            if metric not in drf:
+                continue
+            row = drf[metric]
+            print(
+                f"  {metric:<{width}}{row['drf_mean']:>12.4f}{row['drf_median']:>12.4f}"
+                f"{row['positive']:>14.4f}{row['negative']:>14.4f}  {row['negative_control']}"
+            )
+
+        controls = context.control_profiles()
+        line_results: dict[str, dict] = {
+            "n_train": context.n_train,
+            "n_held_out": len(context.perturbations),
+            "n_dropped": context.n_dropped,
+            "median_cells": float(np.median(depths)),
+            "median_significant_genes": float(np.median(significant)),
+            "drf": drf,
+            "layers": {},
+        }
+
+        for layer_name, features in layers.items():
+            genes = context.genes
+            covered = sum(1 for gene in genes if gene in features)
+            print(f"\n  ---- {layer_name}: {covered} of {len(genes)} held-out genes covered ----")
+
+            table: dict[str, dict[str, float]] = {}
+            for control_name in (
+                "mean_baseline",
+                "control_baseline",
+                "interpolated_duplicate",
+            ):
+                table[control_name] = aggregate(context.score(controls[control_name]))
+            for kind in args.kinds:
+                profiles = _arm_profiles(
+                    kind,
+                    train,
+                    test,
+                    line,
+                    genes,
+                    features if features else None,
+                    args.seed,
+                )
+                if profiles is None:
+                    continue
+                missing = [gene for gene in genes if gene not in profiles]
+                if missing:
+                    logger.warning(
+                        "%s/%s predicted %d of %d held-out genes; skipping",
+                        layer_name,
+                        kind,
+                        len(genes) - len(missing),
+                        len(genes),
+                    )
+                    continue
+                table[kind] = aggregate(context.score(profiles))
+                del profiles
+                gc.collect()
+
+            print(_format_table(table, METRIC_ORDER))
+            line_results["layers"][layer_name] = {
+                "genes_covered": covered,
+                "arms": table,
+            }
+            if args.out:  # written per layer, so a later failure keeps the finished rows
+                results[line] = line_results
+                Path(args.out).write_text(json.dumps(results, indent=2))
+
+        results[line] = line_results
+        del context, train, test
+        gc.collect()
+
+    if args.out:
+        Path(args.out).write_text(json.dumps(results, indent=2))
+        logger.info("wrote %s", args.out)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -18,7 +18,7 @@ import pytest
 from scipy import sparse
 
 
-def _write_h5ad(path: Path, counts: np.ndarray, targets, batches, genes) -> None:
+def _write_h5ad(path: Path, counts: np.ndarray, targets, batches, genes, cell_ids=None) -> None:
     """A minimal CSC .h5ad with the obs columns the builder reads."""
     csc = sparse.csc_matrix(counts)
     with h5py.File(path, "w") as f:
@@ -31,7 +31,13 @@ def _write_h5ad(path: Path, counts: np.ndarray, targets, batches, genes) -> None
         var = f.create_group("var")
         var.create_dataset("_index", data=np.asarray(genes, dtype="S16"))
         obs = f.create_group("obs")
-        obs.create_dataset("_index", data=np.asarray([str(i) for i in range(len(targets))], "S8"))
+        obs.create_dataset(
+            "_index",
+            data=np.asarray(
+                [str(i) for i in range(len(targets))] if cell_ids is None else list(cell_ids),
+                dtype="S24",
+            ),
+        )
         obs.create_dataset("gene_target", data=np.asarray(targets, dtype="S24"))
         obs.create_dataset("channel", data=np.asarray(batches, dtype="S24"))
         obs.create_dataset("total_counts", data=counts.sum(axis=1).astype(np.float64))
@@ -199,8 +205,16 @@ def test_several_files_are_read_as_one_experiment(tmp_path: Path) -> None:
     ).returncode == 0
 
     first, second = tmp_path / "a.h5ad", tmp_path / "b.h5ad"
-    _write_h5ad(first, counts[:n_each], targets[:n_each], batches[:n_each], genes)
-    _write_h5ad(second, counts[n_each:], targets[n_each:], batches[n_each:], genes)
+    # Disjoint cell ids: these two files hold DIFFERENT cells of one experiment. Left at the
+    # writer's default they would both be numbered from zero, which is a collision rather than a
+    # shared cell, and the builder is right to treat identity as identity.
+    ids = [f"c{i}" for i in range(n_each * 2)]
+    _write_h5ad(
+        first, counts[:n_each], targets[:n_each], batches[:n_each], genes, cell_ids=ids[:n_each]
+    )
+    _write_h5ad(
+        second, counts[n_each:], targets[n_each:], batches[n_each:], genes, cell_ids=ids[n_each:]
+    )
     split_out = tmp_path / "split.npz"
     result = subprocess.run(
         [
@@ -577,3 +591,103 @@ def test_the_depth_cap_limits_cells_per_target_and_leaves_controls_alone(tmp_pat
         row_a = [str(t) for t in a["targets"]].index("BBB")
         row_b = [str(t) for t in b["targets"]].index("BBB")
         np.testing.assert_allclose(a["effects"][row_a], b["effects"][row_b], rtol=1e-6, atol=1e-6)
+
+
+# ------------------------------------------------- cells shared between files (the VCC H1 case)
+
+
+def _shared_control_files(tmp_path: Path, n_controls: int):
+    """Two files of one experiment that SHARE every control cell, as VCC 2025's three do.
+
+    The control rows are byte-identical and carry the same cell ids and the same batch label in
+    both files, which is what the real H1 files do.
+    """
+    rng = np.random.default_rng(5)
+    genes = [f"G{j}" for j in range(6)]
+    controls = rng.integers(1, 60, size=(n_controls, 6)).astype(np.float32)
+    control_ids = [f"ctrl{i}" for i in range(n_controls)]
+
+    paths = []
+    for which, targets_here in enumerate((["A"] * 8, ["B"] * 8)):
+        perturbed = rng.integers(1, 60, size=(8, 6)).astype(np.float32)
+        counts = np.vstack([controls, perturbed])
+        targets = ["non-targeting"] * n_controls + targets_here
+        batches = ["b0"] * (n_controls + 8)
+        ids = control_ids + [f"p{which}_{i}" for i in range(8)]
+        path = tmp_path / f"part{which}.h5ad"
+        _write_h5ad(path, counts, targets, batches, genes, cell_ids=ids)
+        paths.append(path)
+
+    panel = tmp_path / "panel.json"
+    panel.write_text(json.dumps(genes))
+    return paths, panel, n_controls
+
+
+def _build(tmp_path: Path, paths, panel, out_name: str, *extra: str):
+    out = tmp_path / out_name
+    result = subprocess.run(
+        [
+            sys.executable, "scripts/build_effects.py", *[str(p) for p in paths],
+            "--panel", str(panel), "--target-col", "gene_target", "--batch-col", "channel",
+            "--control-label", "non-targeting", "--min-cells", "1",
+            "--halves", "--out", str(out), *extra,
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr[-3000:]
+    return out, result.stderr + result.stdout
+
+
+def test_a_cell_in_two_files_is_read_once(tmp_path: Path) -> None:
+    """Three files of one experiment can share their cells; the row count does not reveal it."""
+    paths, panel, n_controls = _shared_control_files(tmp_path, n_controls=9)
+    _, log = _build(tmp_path, paths, panel, "dedup.npz")
+    assert f"{n_controls} of {2 * n_controls + 16} rows are cells repeated across files" in log
+    assert f"for {n_controls + 16} distinct cells" in log
+
+
+def test_the_halves_of_a_group_share_no_cell_when_files_overlap(tmp_path: Path) -> None:
+    """The bug this exists for: shared cells make the split-half ceiling come out too high.
+
+    Halves are assigned by alternating position within a group, which is independent only if each
+    cell appears once. With the controls duplicated and an odd row count per batch, the same
+    control cell lands in BOTH halves, the halves share control noise, and they agree better than
+    they should. Asserted as a NUMBER: with identical duplicated controls the two halves of a
+    perturbation must still be differenced against disjoint control cells, so dropping the
+    duplicates has to CHANGE the stored halves.
+    """
+    # 9 controls per file -> 18 rows in one batch, and 9 is odd, so the real H1 condition.
+    paths, panel, _ = _shared_control_files(tmp_path, n_controls=9)
+    deduped, _ = _build(tmp_path, paths, panel, "dedup.npz")
+    kept, log = _build(tmp_path, paths, panel, "kept.npz", "--keep-duplicate-cells")
+    assert "repeated across files" not in log
+
+    with np.load(deduped, allow_pickle=False) as a, np.load(kept, allow_pickle=False) as b:
+        assert [str(t) for t in a["targets"]] == [str(t) for t in b["targets"]]
+        # The EFFECTS survive duplication: identical cells counted equally give the same mean,
+        # which is why the scored tables built on duplicated controls were still right.
+        np.testing.assert_allclose(a["effects"], b["effects"], rtol=1e-5, atol=1e-6)
+        # The HALVES do not.
+        assert not np.allclose(a["effects_half0"], b["effects_half0"], rtol=1e-4), (
+            "dropping duplicated cells left the halves unchanged, so they were never being "
+            "assigned over distinct cells and the ceiling bug is not fixed"
+        )
+
+
+def test_disjoint_files_are_untouched(tmp_path: Path) -> None:
+    """The dedupe must not fire on files that genuinely share nothing, or it would drop data."""
+    rng = np.random.default_rng(7)
+    genes = [f"G{j}" for j in range(5)]
+    paths = []
+    for which in range(2):
+        counts = rng.integers(1, 40, size=(10, 5)).astype(np.float32)
+        targets = ["non-targeting"] * 5 + [f"T{which}"] * 5
+        _write_h5ad(
+            paths.append(tmp_path / f"d{which}.h5ad") or paths[-1],
+            counts, targets, ["b0"] * 10, genes,
+            cell_ids=[f"f{which}c{i}" for i in range(10)],
+        )
+    panel = tmp_path / "panel.json"
+    panel.write_text(json.dumps(genes))
+    _, log = _build(tmp_path, paths, panel, "disjoint.npz")
+    assert "repeated across files" not in log

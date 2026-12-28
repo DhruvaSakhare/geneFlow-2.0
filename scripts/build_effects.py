@@ -56,6 +56,25 @@ def _categorical(group: h5py.Group, name: str) -> np.ndarray:
     return values.astype(str)
 
 
+def _cell_ids(handle: h5py.File) -> np.ndarray:
+    """Each cell's identity, from whichever obs column anndata recorded as the index.
+
+    Needed because several files can be one experiment and the same cell can appear in more than
+    one of them, which has to be detected by identity rather than assumed from the row count.
+    """
+    obs = handle["obs"]
+    name = obs.attrs.get("_index", "_index")
+    if isinstance(name, bytes):
+        name = name.decode()
+    if name not in obs:
+        raise SystemExit(
+            f"obs has no index column {name!r}, so cells repeated across files cannot be "
+            f"identified. It holds {sorted(obs)}. Pass --keep-duplicate-cells only if the files "
+            "are known to be disjoint."
+        )
+    return _categorical(obs, str(name))
+
+
 def _accumulate(
     X,
     *,
@@ -234,6 +253,13 @@ def main() -> int:
         "count, gene set and dataset at once, so only varying depth inside one line isolates it.",
     )
     parser.add_argument(
+        "--keep-duplicate-cells",
+        action="store_true",
+        help="do not drop cells that appear in more than one input file. Only for files known to "
+        "be disjoint: the default is to read each cell once, because the VCC 2025 H1 line ships "
+        "as three files that SHARE all 38,176 of their control cells.",
+    )
+    parser.add_argument(
         "--halves",
         action="store_true",
         help="also write two effects per perturbation from disjoint halves of its cells, each "
@@ -333,12 +359,69 @@ def main() -> int:
             len(np.unique(batches)),
         )
 
+        # A cell that appears in several input files is read ONCE. The VCC 2025 H1 line ships as
+        # three files that share all 38,176 of their control cells, so a plain concatenation reads
+        # every control three times.
+        #
+        # The per-batch control MEAN survives that -- identical cells counted equally give the
+        # same mean, and H1's control batch labels agree across all three files, so the effects
+        # themselves were right. The HALVES do not survive it. They are assigned by alternating
+        # position within a group, which is independent only if each cell appears once; with every
+        # control tripled, 32 of H1's 48 control batches have an odd row count and the same control
+        # cell lands in BOTH halves. The halves then share control noise and agree better than
+        # they should, so the split-half ceiling comes out too high -- and the ceiling is the
+        # number that decides whether a line's benchmark can resolve anything at all.
+        pre_drop: list[np.ndarray] = []
+        if len(args.h5ad) > 1 and not args.keep_duplicate_cells:
+            cell_ids = np.concatenate([_cell_ids(handle) for handle in handles])
+            _, first_copy = np.unique(cell_ids, return_index=True)
+            repeated = np.ones(len(cell_ids), dtype=bool)
+            repeated[first_copy] = False
+            if repeated.any():
+                # A repeated id must really be the same cell. If two files disagree about a cell's
+                # target or batch then the ids are not unique across files -- obs indices numbered
+                # from zero in each file look exactly like shared cells -- and dropping the later
+                # copies would silently delete real data. Refuse instead.
+                order = np.argsort(cell_ids, kind="stable")
+                grouped = cell_ids[order]
+                same = np.flatnonzero(grouped[1:] == grouped[:-1])
+                clash = [
+                    str(grouped[i])
+                    for i in same
+                    if targets[order[i]] != targets[order[i + 1]]
+                    or batches[order[i]] != batches[order[i + 1]]
+                ]
+                if clash:
+                    raise SystemExit(
+                        f"{len(clash)} cell ids repeat across these files while disagreeing about "
+                        f"their target or batch, e.g. {clash[:5]}. That is not one cell read "
+                        "twice, so the obs indices are not unique across the files and dropping "
+                        "the later copies would delete real cells. Give the files unique cell "
+                        "ids, or pass --keep-duplicate-cells if they are known to be disjoint "
+                        "(note that the halves, and so the split-half ceiling, are only "
+                        "independent when each cell is read once)."
+                    )
+                pre_drop.append(np.flatnonzero(repeated))
+                logger.info(
+                    "%d of %d rows are cells repeated across files; keeping one copy of each, "
+                    "for %d distinct cells",
+                    int(repeated.sum()),
+                    len(cell_ids),
+                    len(first_copy),
+                )
+
         # Halves are assigned per cell WITHIN its group, so each half of a perturbation is
         # differenced against the matching half of that batch's controls and the two are fully
         # independent. Alternating by position within the group keeps the halves equal in size
         # even for a group of three cells, where a coin flip often would not.
         if args.halves:
-            order = np.argsort(group_of, kind="stable")
+            # Repeated cells are parked in a bucket past the real groups BEFORE the alternation,
+            # not merely dropped afterwards: left in, they would consume parity positions and the
+            # two halves of a group would no longer be disjoint sets of cells.
+            eligible = np.ones(len(group_of), dtype=bool)
+            if pre_drop:
+                eligible[np.concatenate(pre_drop)] = False
+            order = np.argsort(np.where(eligible, group_of, n_groups), kind="stable")
             half = np.empty(len(group_of), dtype=np.int64)
             half[order] = np.arange(len(order)) % 2
             fine_of = group_of * 2 + half
@@ -349,7 +432,7 @@ def main() -> int:
             n_fine = n_groups
             fine_counts = counts
 
-        drop_rows: list[np.ndarray] = []
+        drop_rows: list[np.ndarray] = list(pre_drop)
         if args.targets:
             wanted = set(read_gene_list(args.targets) or [])
             if not wanted:

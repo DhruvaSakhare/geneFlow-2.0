@@ -1,0 +1,255 @@
+#!/usr/bin/env python
+"""Score the closed-form arms against PREBUILT effects, so the cell count is a variable.
+
+``scripts/build_effects.py`` streams the whole atlas and writes one mean effect per perturbation,
+with a median of 218 cells behind each rather than the loader's ~50. Those files were orphaned:
+nothing read them, so every scored number still came from the 50-cell path and the claim that more
+cells is the lever was not true of any result. This is the consumer.
+
+The arms need no change. An arm asks a population for ``mean_effect(key)``, and that is
+``perturbed[key].mean(axis=0) - control[line].mean(axis=0)``. So a prebuilt effect is expressed
+exactly by one perturbed row holding the effect and one control row of zeros:
+
+    mean_effect(key) = effect - 0 = effect
+
+No batch labels are attached, and that is correct rather than a shortcut: the differencing already
+happened inside the builder, within batch, and attaching labels here would difference twice.
+
+    python scripts/run_effects_fit.py effects.npz --target-genes held_out.json \
+        --layers string=string64.npz --kinds mean_effect linear bilinear residual_bilinear
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+
+if str(Path(__file__).resolve().parent.parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from geneflow.models.predictor import ExperimentKey, PopulationData
+from geneflow.utils.logging import configure_logging, get_logger
+
+logger = get_logger("run_effects_fit")
+
+LINE = "prebuilt:effects"
+
+
+def _population(
+    effects: np.ndarray, targets: list[str], genes: list[str]
+) -> PopulationData:
+    """One row per perturbation and one zero control row, so mean_effect returns the effect."""
+    return PopulationData(
+        control={LINE: np.zeros((1, effects.shape[1]), dtype=np.float32)},
+        perturbed={
+            ExperimentKey(cell_line=LINE, target_gene=target): effects[i][None, :].astype(
+                np.float32
+            )
+            for i, target in enumerate(targets)
+        },
+        feature_names=list(genes),
+    )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("effects", help="an .npz from scripts/build_effects.py")
+    parser.add_argument("--target-genes", required=True, help="JSON list of held-out genes")
+    parser.add_argument("--layers", nargs="+", required=True, help="NAME=PATH")
+    parser.add_argument(
+        "--kinds", nargs="+", default=["mean_effect", "linear", "bilinear", "residual_bilinear"]
+    )
+    parser.add_argument(
+        "--min-cells",
+        type=int,
+        default=0,
+        help="drop perturbations with fewer cells behind their effect, to sweep the cell count "
+        "on identical genes rather than by rebuilding at a different cap",
+    )
+    parser.add_argument(
+        "--split-half",
+        action="store_true",
+        help="report the ceiling instead of fitting: how well one half of each perturbation's "
+        "cells predicts the other half, under the same metric the arms are scored by. Needs an "
+        "effects file built with --halves.",
+    )
+    parser.add_argument("--folds", type=int, default=1)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--out", default=None)
+    args = parser.parse_args()
+    configure_logging()
+
+    from geneflow.evaluation.report import run_baselines
+
+    with np.load(args.effects, allow_pickle=False) as stored:
+        effects = stored["effects"]
+        targets = [str(t) for t in stored["targets"]]
+        genes = [str(g) for g in stored["genes"]]
+        n_cells = stored["n_cells"] if "n_cells" in stored.files else None
+        n_batches = stored["n_batches"] if "n_batches" in stored.files else None
+        # Loaded here, with everything else, so that --min-cells reindexes the halves along with
+        # the effects. Loading them later would silently pair half-effects with the wrong genes.
+        halves = (
+            [stored["effects_half0"], stored["effects_half1"]]
+            if "effects_half0" in stored.files
+            else None
+        )
+    logger.info("%d effects over %d genes, from %s", len(targets), len(genes), args.effects)
+    if n_cells is not None:
+        logger.info(
+            "cells behind each effect: median %d, min %d, max %d",
+            int(np.median(n_cells)),
+            int(n_cells.min()),
+            int(n_cells.max()),
+        )
+    if n_batches is not None:
+        logger.info("batches behind each effect: median %d", int(np.median(n_batches)))
+
+    if args.min_cells and n_cells is not None:
+        keep = np.flatnonzero(n_cells >= args.min_cells)
+        if not len(keep):
+            raise SystemExit(
+                f"no perturbation has {args.min_cells} cells behind it; the most any has is "
+                f"{int(n_cells.max())}"
+            )
+        logger.info(
+            "keeping %d of %d perturbations with at least %d cells",
+            len(keep),
+            len(targets),
+            args.min_cells,
+        )
+        effects, targets = effects[keep], [targets[i] for i in keep]
+        n_cells = n_cells[keep]
+        if halves is not None:
+            halves = [half[keep] for half in halves]
+
+    held_out = set(json.loads(Path(args.target_genes).read_text()))
+    test_names = [t for t in targets if t in held_out]
+    train_names = [t for t in targets if t not in held_out]
+    if not test_names:
+        raise SystemExit(
+            f"none of {len(held_out)} held-out genes has an effect in this file; its targets look "
+            f"like {targets[:3]}"
+        )
+    if not train_names:
+        raise SystemExit(
+            f"every one of the {len(test_names)} perturbations left is held out, so there is "
+            "nothing to train on. A --min-cells threshold narrows the pool before the split, so a "
+            "high one can remove the training side entirely."
+        )
+    logger.info("%d held out, %d for training", len(test_names), len(train_names))
+
+    if args.split_half:
+        if halves is None:
+            raise SystemExit(
+                f"{args.effects} holds no halves; rebuild it with --halves. Splitting the stored "
+                "effect here would compare it with itself and report a ceiling of 1."
+            )
+        first, second = halves
+        rows = [i for i, t in enumerate(targets) if t in held_out]
+        usable = [
+            i
+            for i in rows
+            if np.all(np.isfinite(first[i])) and np.all(np.isfinite(second[i]))
+        ]
+        if not usable:
+            raise SystemExit("no held-out perturbation has both halves measurable")
+        per_gene = [
+            float(np.corrcoef(first[i], second[i])[0, 1])
+            for i in usable
+            if np.std(first[i]) > 0 and np.std(second[i]) > 0
+        ]
+        ceiling = float(np.mean(per_gene))
+        print(
+            f"\nsplit-half ceiling on {len(per_gene)} of {len(rows)} held-out perturbations: "
+            f"{ceiling:.4f}"
+        )
+        if n_cells is not None:
+            behind = n_cells[usable]
+            print(
+                f"cells behind each half: about {int(np.median(behind)) // 2}, "
+                f"from {int(np.median(behind))} per perturbation"
+            )
+        if args.out:
+            Path(args.out).write_text(
+                json.dumps(
+                    {
+                        "effects": str(args.effects),
+                        "split_half": ceiling,
+                        "n_scored": len(per_gene),
+                        "median_cells": (
+                            int(np.median(n_cells[usable])) if n_cells is not None else None
+                        ),
+                        "min_cells": args.min_cells,
+                    },
+                    indent=2,
+                )
+            )
+        return 0
+
+    index = {t: i for i, t in enumerate(targets)}
+    train = _population(effects[[index[t] for t in train_names]], train_names, genes)
+    test = _population(effects[[index[t] for t in test_names]], test_names, genes)
+
+    layers: dict[str, dict[str, np.ndarray]] = {}
+    for item in args.layers:
+        name, _, path = item.partition("=")
+        with np.load(path, allow_pickle=False) as stored:
+            layer_genes = [str(g) for g in stored["genes"]]
+            vectors = stored["features"] if "features" in stored.files else stored["embeddings"]
+        layers[name] = dict(zip(layer_genes, vectors, strict=True))
+        logger.info("layer %s: %d genes x %d dims", name, len(layer_genes), vectors.shape[1])
+
+    results: dict[str, dict] = {}
+    for name, features in layers.items():
+        covered = sum(1 for t in test_names if t in features)
+        logger.info("%s covers %d of %d held-out genes", name, covered, len(test_names))
+        scored = run_baselines(
+            train,
+            test,
+            LINE,
+            cfg={
+                "bilinear": {"fallback": "bias"},
+                "linear": {"fallback": "global"},
+                "mean_effect": {"per_line": True},
+            },
+            gene_features=features,
+            kinds=tuple(args.kinds),
+            target_genes=sorted(test_names),
+            n_cells=1,
+            top_k=50,
+            seed=args.seed,
+        )
+        results[name] = {
+            arm: {k: float(v) for k, v in metrics.items() if np.isscalar(v) or np.ndim(v) == 0}
+            for arm, metrics in scored.items()
+        }
+        for arm, metrics in scored.items():
+            print(
+                f"{name:>8} | {arm}: delta_pearson={metrics.get('delta_pearson', float('nan')):.4f}"
+            )
+        del scored
+
+    if args.out:
+        Path(args.out).write_text(
+            json.dumps(
+                {
+                    "effects": str(args.effects),
+                    "min_cells": args.min_cells,
+                    "n_held_out": len(test_names),
+                    "median_cells": int(np.median(n_cells)) if n_cells is not None else None,
+                    "results": results,
+                },
+                indent=2,
+            )
+        )
+        logger.info("wrote %s", args.out)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

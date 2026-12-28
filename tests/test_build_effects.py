@@ -235,3 +235,74 @@ def test_a_control_label_matching_nothing_fails_on_that_rather_than_on_batching(
         "--batch-col", "channel", "--control-label", "NTC",
     )
     assert ok.returncode == 0, ok.stderr[-1500:]
+
+
+def test_halves_fold_back_to_the_same_effect(tmp_path: Path) -> None:
+    """--halves must not change the main answer: the pooled effect stays bit-for-bit the same.
+
+    If splitting the cells shifted the headline effect, every comparison between a run with the
+    flag and one without it would be measuring the flag.
+    """
+    rng = np.random.default_rng(3)
+    genes = [f"G{i}" for i in range(5)]
+    n = 48
+    targets = ["NTC"] * 16 + ["AAA"] * 16 + ["BBB"] * 16
+    batches = [f"ch{i % 2}" for i in range(n)]
+    counts = rng.poisson(5.0, (n, len(genes))).astype(np.float32)
+
+    h5 = tmp_path / "h.h5ad"
+    _write_h5ad(h5, counts, targets, batches, genes)
+    panel_path = tmp_path / "p.json"
+    panel_path.write_text(json.dumps(genes))
+
+    plain, halved = tmp_path / "plain.npz", tmp_path / "halved.npz"
+    common = ("--batch-col", "channel", "--control-label", "NTC")
+    assert _run(h5, panel_path, plain, *common).returncode == 0
+    assert _run(h5, panel_path, halved, *common, "--halves").returncode == 0
+
+    with np.load(plain, allow_pickle=False) as a, np.load(halved, allow_pickle=False) as b:
+        assert [str(t) for t in a["targets"]] == [str(t) for t in b["targets"]]
+        np.testing.assert_allclose(a["effects"], b["effects"], rtol=1e-6, atol=1e-7)
+        assert "effects_half0" in b.files and "effects_half1" in b.files
+        assert b["effects_half0"].shape == a["effects"].shape
+
+
+def test_the_two_halves_rest_on_disjoint_cells(tmp_path: Path) -> None:
+    """A ceiling computed from overlapping cells would be optimistic and meaningless.
+
+    Two genes, so library-size normalisation cannot collapse the cells to the same vector: AAA's
+    two cells have opposite composition. With one cell per half, each half's effect is that cell's
+    own value, so if the halves were drawn from the same cells they would be equal.
+    """
+    genes = ["G0", "G1"]
+    counts = np.array(
+        [
+            [100.0, 1.0],   # AAA cell 1: mostly G0
+            [1.0, 100.0],   # AAA cell 2: mostly G1
+            [50.0, 50.0],   # controls, balanced
+            [50.0, 50.0],
+        ],
+        dtype=np.float32,
+    )
+    targets = ["AAA", "AAA", "NTC", "NTC"]
+    batches = ["ch0"] * 4
+
+    h5 = tmp_path / "d.h5ad"
+    _write_h5ad(h5, counts, targets, batches, genes)
+    panel_path = tmp_path / "p.json"
+    panel_path.write_text(json.dumps(genes))
+    out = tmp_path / "o.npz"
+    assert _run(
+        h5, panel_path, out, "--batch-col", "channel", "--control-label", "NTC",
+        "--min-cells", "1", "--halves",
+    ).returncode == 0
+
+    with np.load(out, allow_pickle=False) as got:
+        first = got["effects_half0"][0]
+        second = got["effects_half1"][0]
+        assert np.all(np.isfinite(first)) and np.all(np.isfinite(second))
+        # Opposite composition: one half must be positive on G0 and the other on G1.
+        assert np.sign(first[0]) == -np.sign(second[0]), (
+            f"halves agree on G0 ({first} vs {second}), so they share cells"
+        )
+        assert float(got["n_cells"][0]) == 2, "both cells still sit behind the main effect"

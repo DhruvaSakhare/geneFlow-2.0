@@ -67,6 +67,14 @@ def main() -> int:
     parser.add_argument("--total-counts-col", default="total_counts")
     parser.add_argument("--target-sum", type=float, default=1e4)
     parser.add_argument("--min-cells", type=int, default=2)
+    parser.add_argument(
+        "--halves",
+        action="store_true",
+        help="also write two effects per perturbation from disjoint halves of its cells, each "
+        "differenced against its own half of the controls. Their agreement is the ceiling: how "
+        "well the measurement predicts ITSELF at this cell count, which is the number that says "
+        "whether the benchmark can resolve anything at all.",
+    )
     args = parser.parse_args()
     configure_logging()
 
@@ -111,6 +119,21 @@ def main() -> int:
         group_target = target_names[present // len(batch_names)]
         group_batch = batch_names[present % len(batch_names)]
         counts = np.bincount(group_of, minlength=n_groups).astype(np.float64)
+        # Halves are assigned per cell WITHIN its group, so each half of a perturbation is
+        # differenced against the matching half of that batch's controls and the two are fully
+        # independent. Alternating by position within the group keeps the halves equal in size
+        # even for a group of three cells, where a coin flip often would not.
+        if args.halves:
+            order = np.argsort(group_of, kind="stable")
+            half = np.empty(len(group_of), dtype=np.int64)
+            half[order] = np.arange(len(order)) % 2
+            fine_of = group_of * 2 + half
+            n_fine = n_groups * 2
+            fine_counts = np.bincount(fine_of, minlength=n_fine).astype(np.float64)
+        else:
+            fine_of = group_of
+            n_fine = n_groups
+            fine_counts = counts
         logger.info(
             "%d cells, %d distinct (target, batch) groups, %d targets, %d batches",
             len(targets),
@@ -131,7 +154,7 @@ def main() -> int:
         indptr = np.asarray(X["indptr"][:])
         data, indices = X["data"], X["indices"]
 
-        sums = np.zeros((n_groups, len(columns)), dtype=np.float64)
+        sums = np.zeros((n_fine, len(columns)), dtype=np.float64)
         for out_col, (_, var_col) in enumerate(columns):
             start, stop = int(indptr[var_col]), int(indptr[var_col + 1])
             if stop <= start:
@@ -142,12 +165,22 @@ def main() -> int:
             # quantity that would still look like an expression level.
             transformed = np.log1p(values * scale[rows])
             sums[:, out_col] = np.bincount(
-                group_of[rows], weights=transformed, minlength=n_groups
+                fine_of[rows], weights=transformed, minlength=n_fine
             )
             if out_col % 500 == 0:
                 logger.info("  %d of %d panel genes", out_col, len(columns))
 
-    means = sums / np.maximum(counts, 1.0)[:, None]
+    fine_means = sums / np.maximum(fine_counts, 1.0)[:, None]
+    if args.halves:
+        # Fold the halves back together for the main effect, so the pooled answer is identical to
+        # the one computed without --halves rather than merely close to it.
+        means = (sums.reshape(n_groups, 2, -1).sum(axis=1)) / np.maximum(counts, 1.0)[:, None]
+        half_means = [fine_means[0::2], fine_means[1::2]]
+        half_counts = [fine_counts[0::2], fine_counts[1::2]]
+    else:
+        means = fine_means
+        half_means = []
+        half_counts = []
 
     # Effects, differenced within batch: a batch with perturbed cells but no controls is skipped
     # rather than differenced against a pooled control mean, which is the confound this avoids.
@@ -204,8 +237,35 @@ def main() -> int:
         f"min {per_batch.min()}, max {per_batch.max()}"
     )
 
+    extra: dict[str, np.ndarray] = {}
+    if args.halves:
+        for which, (hmeans, hcounts) in enumerate(zip(half_means, half_counts, strict=True)):
+            control_half = {
+                batch: hmeans[i]
+                for i, batch in enumerate(group_batch)
+                if is_control[i] and hcounts[i] >= 1
+            }
+            rows = []
+            for target in names:
+                usable = [
+                    i
+                    for i in np.flatnonzero((group_target == target) & (hcounts >= 1))
+                    if group_batch[i] in control_half
+                ]
+                rows.append(
+                    np.mean([hmeans[i] - control_half[group_batch[i]] for i in usable], axis=0)
+                    if usable
+                    else np.full(len(columns), np.nan)
+                )
+            extra[f"effects_half{which}"] = np.asarray(rows, dtype=np.float32)
+        usable_both = np.isfinite(extra["effects_half0"]).all(axis=1) & np.isfinite(
+            extra["effects_half1"]
+        ).all(axis=1)
+        print(f"both halves measurable for {int(usable_both.sum())} of {len(names)} targets")
+
     np.savez_compressed(
         args.out,
+        **extra,
         effects=np.stack([effects[t] for t in names]),
         targets=np.asarray(names),
         genes=np.asarray([gene for gene, _ in columns]),

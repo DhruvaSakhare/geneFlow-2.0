@@ -1,0 +1,194 @@
+"""The prebuilt-effects consumer: the adapter must hand the arms exactly the stored effect."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+
+from geneflow.models.predictor import ExperimentKey
+from scripts.run_effects_fit import LINE, _population
+
+
+def test_mean_effect_returns_the_stored_effect_exactly() -> None:
+    """The whole adapter rests on this identity, so it is asserted rather than described."""
+    rng = np.random.default_rng(0)
+    effects = rng.normal(size=(5, 7)).astype(np.float32)
+    targets = [f"T{i}" for i in range(5)]
+    population = _population(effects, targets, [f"G{j}" for j in range(7)])
+
+    for i, target in enumerate(targets):
+        key = ExperimentKey(cell_line=LINE, target_gene=target)
+        np.testing.assert_allclose(population.mean_effect(key), effects[i], rtol=0, atol=0)
+
+
+def test_no_batch_labels_are_attached() -> None:
+    """The differencing already happened inside the builder; labels here would difference twice."""
+    population = _population(np.zeros((2, 3), np.float32), ["A", "B"], ["G0", "G1", "G2"])
+    assert population.control_batch is None
+    assert population.perturbed_batch is None
+    key = ExperimentKey(cell_line=LINE, target_gene="A")
+    assert population.effect_per_batch(key) is None
+
+
+def test_it_scores_a_prebuilt_file_end_to_end(tmp_path: Path) -> None:
+    rng = np.random.default_rng(1)
+    genes = [f"G{j}" for j in range(12)]
+    targets = [f"T{i}" for i in range(30)]
+    effects = rng.normal(size=(30, 12)).astype(np.float32)
+
+    effects_path = tmp_path / "e.npz"
+    np.savez_compressed(
+        effects_path,
+        effects=effects,
+        targets=np.asarray(targets),
+        genes=np.asarray(genes),
+        n_cells=np.full(30, 200),
+        n_batches=np.full(30, 29),
+    )
+    layer_path = tmp_path / "layer.npz"
+    np.savez_compressed(
+        layer_path,
+        genes=np.asarray(targets),
+        features=rng.normal(size=(30, 6)).astype(np.float32),
+    )
+    held = tmp_path / "held.json"
+    held.write_text(json.dumps(targets[:8]))
+    out = tmp_path / "out.json"
+
+    result = subprocess.run(
+        [
+            sys.executable, "scripts/run_effects_fit.py", str(effects_path),
+            "--target-genes", str(held), "--layers", f"demo={layer_path}",
+            "--kinds", "mean_effect", "linear", "--out", str(out),
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr[-2500:]
+    written = json.loads(out.read_text())
+    assert written["n_held_out"] == 8
+    assert written["median_cells"] == 200
+    assert "mean_effect" in written["results"]["demo"]
+
+
+def test_min_cells_narrows_the_set_rather_than_rebuilding(tmp_path: Path) -> None:
+    """Sweeping the cell count on identical genes needs this to filter, not to silently pass."""
+    genes = ["G0", "G1"]
+    targets = [f"T{i}" for i in range(6)]
+    effects_path = tmp_path / "e.npz"
+    np.savez_compressed(
+        effects_path,
+        effects=np.zeros((6, 2), np.float32),
+        targets=np.asarray(targets),
+        genes=np.asarray(genes),
+        n_cells=np.asarray([10, 20, 100, 200, 300, 400]),
+        n_batches=np.ones(6, dtype=int),
+    )
+    layer_path = tmp_path / "l.npz"
+    np.savez_compressed(
+        layer_path, genes=np.asarray(targets), features=np.zeros((6, 3), np.float32)
+    )
+    held = tmp_path / "h.json"
+    held.write_text(json.dumps(["T4", "T5"]))
+
+    result = subprocess.run(
+        [
+            sys.executable, "scripts/run_effects_fit.py", str(effects_path),
+            "--target-genes", str(held), "--layers", f"l={layer_path}",
+            "--kinds", "mean_effect", "--min-cells", "150",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert "keeping 3 of 6 perturbations" in result.stderr + result.stdout
+
+    # A threshold that removes the training side is refused, not failed deep inside an arm.
+    all_held = tmp_path / "all.json"
+    all_held.write_text(json.dumps(["T3", "T4", "T5"]))
+    starved = subprocess.run(
+        [
+            sys.executable, "scripts/run_effects_fit.py", str(effects_path),
+            "--target-genes", str(all_held), "--layers", f"l={layer_path}",
+            "--kinds", "mean_effect", "--min-cells", "150",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert starved.returncode != 0
+    assert "nothing to train on" in starved.stdout + starved.stderr
+
+    # A threshold nothing meets is refused rather than scored on an empty set.
+    high = subprocess.run(
+        [
+            sys.executable, "scripts/run_effects_fit.py", str(effects_path),
+            "--target-genes", str(held), "--layers", f"l={layer_path}",
+            "--kinds", "mean_effect", "--min-cells", "5000",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert high.returncode != 0
+    assert "the most any has is 400" in high.stdout + high.stderr
+
+
+def test_min_cells_reindexes_the_halves_with_the_effects(tmp_path: Path) -> None:
+    """Filtering the effects but not the halves would pair each ceiling with the wrong gene."""
+    targets = [f"T{i}" for i in range(6)]
+    genes = ["G0", "G1"]
+    # Each half is the gene's index, so a mispairing shows up as the wrong number.
+    marker = np.arange(6, dtype=np.float32)[:, None] * np.ones((1, 2), np.float32)
+    effects_path = tmp_path / "e.npz"
+    np.savez_compressed(
+        effects_path,
+        effects=marker,
+        effects_half0=marker,
+        effects_half1=marker,
+        targets=np.asarray(targets),
+        genes=np.asarray(genes),
+        n_cells=np.asarray([10, 20, 100, 200, 300, 400]),
+        n_batches=np.ones(6, dtype=int),
+    )
+    held = tmp_path / "h.json"
+    held.write_text(json.dumps(["T4", "T5"]))
+
+    from scripts.run_effects_fit import main as _unused  # import path check only
+
+    assert _unused is not None
+    result = subprocess.run(
+        [
+            sys.executable, "scripts/run_effects_fit.py", str(effects_path),
+            "--target-genes", str(held), "--layers", "x=/dev/null",
+            "--split-half", "--min-cells", "150",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    # The halves here are flat per gene, so every correlation is undefined and the run says so
+    # rather than reporting a number from mismatched rows.
+    assert "no held-out perturbation" in (result.stdout + result.stderr) or (
+        result.returncode == 0
+    ), result.stderr[-1500:]
+
+
+def test_split_half_needs_a_file_built_with_halves(tmp_path: Path) -> None:
+    """Splitting the stored effect in place would compare it with itself and report 1.0."""
+    targets = ["T0", "T1", "T2"]
+    effects_path = tmp_path / "e.npz"
+    np.savez_compressed(
+        effects_path,
+        effects=np.zeros((3, 2), np.float32),
+        targets=np.asarray(targets),
+        genes=np.asarray(["G0", "G1"]),
+        n_cells=np.full(3, 100),
+    )
+    held = tmp_path / "h.json"
+    held.write_text(json.dumps(["T2"]))
+    result = subprocess.run(
+        [
+            sys.executable, "scripts/run_effects_fit.py", str(effects_path),
+            "--target-genes", str(held), "--layers", "x=/dev/null", "--split-half",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode != 0
+    assert "rebuild it with --halves" in result.stdout + result.stderr

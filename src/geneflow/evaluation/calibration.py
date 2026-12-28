@@ -55,6 +55,12 @@ from geneflow.evaluation.calibrated import (
     technical_duplicate_split,
     welch_degs,
 )
+from geneflow.evaluation.distributional import (
+    DISTRIBUTIONAL_DIRECTION,
+    perfect_reference,
+    resampled_control,
+    score_population,
+)
 from geneflow.utils.logging import get_logger
 
 logger = get_logger("calibration")
@@ -101,6 +107,15 @@ class PerturbationReference:
     """Boolean mask of the top DEGs, from the ground-truth half."""
     n_significant: int
     """Genes at adjusted p < 0.05 in the ground-truth half. Reported, not used for scoring."""
+    truth_cells: np.ndarray | None = None
+    """The ground-truth half's CELLS, kept only when distributional metrics are wanted.
+
+    None by default, because keeping them costs the whole held-out population in memory where the
+    mean metrics need only one vector per perturbation — that asymmetry is what lets a line with
+    eleven thousand perturbations be scored at all.
+    """
+    duplicate_cells: np.ndarray | None = None
+    """The duplicate half's cells: the positive control for the distributional metrics."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -115,6 +130,15 @@ class CalibratedContext:
     perturbations: dict[str, PerturbationReference]
     n_train: int
     n_dropped: int
+    _distributional_seed: int = 0
+    """Seed for resampling the negative control, so its DRF is reproducible run to run."""
+    control_cells: np.ndarray | None = None
+    """The line's control cells, kept only when distributional metrics are wanted.
+
+    Needed because every distributional metric is referenced to the control POPULATION, not to its
+    mean: a prediction made by resampling control cells has the controls' covariance exactly, and
+    nothing short of the cells themselves can show that.
+    """
 
     @property
     def genes(self) -> list[str]:
@@ -254,6 +278,130 @@ class CalibratedContext:
             }
         return out
 
+    # ----------------------------------------------------------------------------------
+    # The distributional half: metrics on the SPREAD of a predicted population
+    # ----------------------------------------------------------------------------------
+
+    def _require_cells(self) -> None:
+        if self.control_cells is None:
+            raise ValueError(
+                "this context was built without cells; pass keep_cells=True to build_context. "
+                "The distributional metrics are computed on populations, and a mean profile "
+                "cannot be turned back into one."
+            )
+
+    def distributional_populations(self) -> dict[str, dict[str, np.ndarray]]:
+        """The reference predictors as POPULATIONS rather than profiles.
+
+        ``technical_duplicate`` is the positive control: the perturbation's other half of real
+        cells, which has the right distribution by construction. ``resampled_control`` is the
+        negative control: real control cells resampled and shifted to the observed mean, which is
+        exactly what every closed-form arm in this project produces and what the Rasmussen lab's
+        cell-builder produces. A metric that cannot separate those two is a metric no generative
+        model can win on, and that is what the dynamic range below measures.
+        """
+        self._require_cells()
+        rng = np.random.default_rng(self._distributional_seed)
+        duplicates: dict[str, np.ndarray] = {}
+        resampled: dict[str, np.ndarray] = {}
+        for gene in self.genes:
+            reference = self.perturbations[gene]
+            assert reference.truth_cells is not None  # guarded by _require_cells
+            assert reference.duplicate_cells is not None
+            duplicates[gene] = reference.duplicate_cells
+            shift = reference.truth_cells.mean(axis=0) - self.control_mean
+            resampled[gene] = resampled_control(
+                self.control_cells, reference.truth_cells.shape[0], shift, rng
+            )
+        return {"technical_duplicate": duplicates, "resampled_control": resampled}
+
+    def score_distribution(
+        self, predicted: Mapping[str, np.ndarray], top_n: int | None = None
+    ) -> dict[str, dict[str, float]]:
+        """Every distributional metric for one arm, per perturbation.
+
+        ``predicted`` is ``{gene: cells}``, not ``{gene: profile}``. An arm that only produces a
+        mean cannot be scored here at all, which is the point: it has not made a claim about the
+        distribution, so it gets no credit and no blame for one.
+        """
+        self._require_cells()
+        out: dict[str, dict[str, float]] = {}
+        for gene in self.genes:
+            reference = self.perturbations[gene]
+            assert reference.truth_cells is not None
+            out[gene] = score_population(
+                np.asarray(predicted[gene], dtype=np.float64),
+                reference.truth_cells,
+                self.control_cells,
+                weights=reference.weights,
+                top_n=top_n,
+            )
+        return out
+
+    def distributional_drf(self, top_n: int | None = None) -> dict[str, dict[str, float]]:
+        """Dynamic range fraction for each distributional metric.
+
+        The perfect value is MEASURED per perturbation for the delta metrics rather than read from
+        a table — a flawless predictor's delta is ``1 - (what the controls already score)``, which
+        is a property of the data. Using 1.0 there understates the range sevenfold; there is a
+        test pinning that.
+        """
+        self._require_cells()
+        populations = self.distributional_populations()
+        positive_rows = self.score_distribution(populations["technical_duplicate"], top_n)
+        negative_rows = self.score_distribution(populations["resampled_control"], top_n)
+
+        out: dict[str, dict[str, float]] = {}
+        for metric, (higher_better, tabled) in DISTRIBUTIONAL_DIRECTION.items():
+            values: list[float] = []
+            positives: list[float] = []
+            negatives: list[float] = []
+            ceilings: list[float] = []
+            for gene in self.genes:
+                reference = self.perturbations[gene]
+                assert reference.truth_cells is not None
+                p_value = positive_rows[gene].get(metric, np.nan)
+                n_value = negative_rows[gene].get(metric, np.nan)
+                if not np.isfinite(p_value) or not np.isfinite(n_value):
+                    continue
+                if tabled is None:
+                    perfect = perfect_reference(
+                        reference.truth_cells,
+                        self.control_cells,
+                        weights=reference.weights,
+                        top_n=top_n,
+                    )[metric]
+                    if not np.isfinite(perfect):
+                        continue
+                else:
+                    perfect = tabled
+                try:
+                    value = dynamic_range_fraction(
+                        p_value, n_value, perfect, higher_better
+                    )
+                except ValueError:
+                    # The negative control scored past perfection, which for a delta metric
+                    # measured on half the cells is a real possibility rather than a bug: skip the
+                    # perturbation and say how many were skipped, never silently clamp.
+                    continue
+                if np.isfinite(value):
+                    values.append(value)
+                    positives.append(p_value)
+                    negatives.append(n_value)
+                    ceilings.append(perfect)
+            if not values:
+                continue
+            out[metric] = {
+                "drf_mean": float(np.mean(values)),
+                "drf_median": float(np.median(values)),
+                "n": float(len(values)),
+                "positive": float(np.mean(positives)),
+                "negative": float(np.mean(negatives)),
+                "perfect": float(np.mean(ceilings)),
+                "negative_control": "resampled_control",
+            }
+        return out
+
 
 def aggregate(rows: Mapping[str, Mapping[str, float]]) -> dict[str, float]:
     """Mean of each metric over perturbations, ignoring ``nan``.
@@ -331,6 +479,7 @@ def build_context(
     reference: Sequence[np.ndarray] | None = None,
     seed: int = 0,
     min_cells: int = MIN_CELLS,
+    keep_cells: bool = False,
 ) -> CalibratedContext:
     """Build the controls for one cell line's held-out set.
 
@@ -440,6 +589,8 @@ def build_context(
             weights=weights,
             degs=deg_mask(truth_pvalues),
             n_significant=int(np.sum(truth_pvalues < 0.05)),
+            truth_cells=truth_cells if keep_cells else None,
+            duplicate_cells=duplicate_cells if keep_cells else None,
         )
 
     if len(perturbations) < 2:
@@ -465,4 +616,5 @@ def build_context(
         perturbations=perturbations,
         n_train=len(training_profiles),
         n_dropped=dropped,
+        control_cells=np.asarray(control, dtype=np.float64) if keep_cells else None,
     )

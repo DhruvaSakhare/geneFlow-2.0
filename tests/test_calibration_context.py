@@ -261,3 +261,117 @@ def test_the_control_pool_moves_delta_pearson_and_leaves_wmse_and_nir_untouched(
     assert abs(sharp_scores["pearson_deltactrl"] - noisy_scores["pearson_deltactrl"]) > 0.1
     assert sharp_scores["wmse"] == pytest.approx(noisy_scores["wmse"])
     assert sharp_scores["nir"] == pytest.approx(noisy_scores["nir"])
+
+
+# ------------------------------------------------------------------------------------------
+# The distributional half
+# ------------------------------------------------------------------------------------------
+
+
+def bimodal_line(
+    n_perturbations: int = 16,
+    n_genes: int = 60,
+    n_affected: int = 8,
+    n_cells: int = 200,
+    effect_size: float = 3.0,
+    seed: int = 0,
+):
+    """A line whose perturbations give a TWO-MODE response, and correlated controls.
+
+    Two departures from :func:`synthetic_line`, both deliberate and both load-bearing:
+
+    * Only half the cells of a perturbation respond. That is the regime CRISPRi actually produces
+      — a knockdown of 70-90% with cells differing in how strongly the gene was suppressed — and
+      it is invisible to every mean-based metric, which sees one point shifted by half the effect.
+    * The control cells carry three shared expression programmes rather than independent noise.
+      With independent controls the off-diagonal covariance is noise, a prediction that copies
+      control cells scores zero on raw covariance agreement, and a test built on such a fixture
+      would pass while measuring nothing. Real control cells are strongly correlated, which is
+      exactly why a control-copying arm scores well on the raw metric.
+    """
+    rng = np.random.default_rng(seed)
+    base = rng.normal(loc=5.0, scale=1.0, size=n_genes)
+    loadings = rng.normal(size=(3, n_genes))
+
+    def cells(count: int) -> np.ndarray:
+        programmes = rng.normal(size=(count, 3)) @ loadings
+        return base + programmes + rng.normal(size=(count, n_genes))
+
+    control = cells(400)
+    held_out: dict[str, np.ndarray] = {}
+    for i in range(n_perturbations):
+        effect = np.zeros(n_genes)
+        moved = rng.choice(n_genes, size=n_affected, replace=False)
+        effect[moved] = rng.normal(scale=effect_size, size=n_affected)
+        silenced = cells(n_cells // 2) + effect
+        escapers = cells(n_cells - n_cells // 2)
+        population = np.vstack([silenced, escapers])
+        rng.shuffle(population)
+        held_out[f"G{i:03d}"] = population
+
+    training_profiles = {
+        f"T{i:03d}": cells(n_cells).mean(axis=0) for i in range(n_perturbations)
+    }
+    return held_out, training_profiles, control, [f"g{i}" for i in range(n_genes)]
+
+
+def test_a_context_without_cells_refuses_the_distributional_metrics_rather_than_guessing():
+    held_out, training, control, names = bimodal_line(n_perturbations=4, n_cells=40)
+    context = build_context("line", held_out, training, control, names, min_cells=8)
+    with pytest.raises(ValueError, match="without cells"):
+        context.distributional_drf()
+
+
+def test_the_distributional_drf_resolves_a_two_mode_response_on_synthetic_cells():
+    """End to end: build a context, measure the dynamic range of the spread metrics.
+
+    This is the check that the wiring works and that the metrics can resolve something when there
+    is something to resolve. It says nothing about our real lines — that is what the cluster runs
+    are for, and the answer there may well be that they resolve nothing.
+    """
+    held_out, training, control, names = bimodal_line()
+    context = build_context(
+        "line", held_out, training, control, names, min_cells=8, keep_cells=True
+    )
+    drf = context.distributional_drf()
+
+    assert drf["delta_cov_corr"]["drf_mean"] > 0.3
+    assert drf["delta_cov_corr"]["perfect"] < 0.9, (
+        "a delta metric's ceiling must be measured, not assumed to be 1"
+    )
+    # The positive control is the perturbation's own other half, so it must beat resampled
+    # control cells on the metric that asks whether the covariance CHANGED.
+    assert drf["delta_cov_corr"]["positive"] > drf["delta_cov_corr"]["negative"]
+
+
+def test_the_negative_control_matches_the_mean_it_is_built_from():
+    """The resampled control must be wrong about the distribution and right about the mean.
+
+    If it were also wrong about the mean it would be a weak negative control, and a distributional
+    metric beating it would not show anything a mean metric does not already show.
+    """
+    held_out, training, control, names = bimodal_line(n_perturbations=6)
+    context = build_context(
+        "line", held_out, training, control, names, min_cells=8, keep_cells=True
+    )
+    populations = context.distributional_populations()
+    for gene in context.genes:
+        truth = context.perturbations[gene].truth_cells
+        assert truth is not None
+        predicted = populations["resampled_control"][gene]
+        # Tolerance is three standard errors of a 100-cell resample from this fixture's
+        # correlated controls (per-gene sd ~2), not a fudge: the shift is applied exactly and
+        # what remains is the sampling error of drawing the cells.
+        assert predicted.mean(axis=0) == pytest.approx(truth.mean(axis=0), abs=1.0)
+
+
+def test_keeping_cells_does_not_change_any_mean_metric():
+    """The two halves of the scorer must not interfere: same seed, same numbers."""
+    held_out, training, control, names = bimodal_line(n_perturbations=8)
+    plain = build_context("line", held_out, training, control, names, min_cells=8)
+    with_cells = build_context(
+        "line", held_out, training, control, names, min_cells=8, keep_cells=True
+    )
+    assert plain.drf()["wmse"]["drf_mean"] == pytest.approx(
+        with_cells.drf()["wmse"]["drf_mean"]
+    )

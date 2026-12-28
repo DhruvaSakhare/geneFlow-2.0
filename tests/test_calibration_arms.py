@@ -184,3 +184,53 @@ def test_the_metric_order_table_covers_everything_the_context_reports():
     assert reported <= set(run_calibration.METRIC_ORDER), sorted(
         reported - set(run_calibration.METRIC_ORDER)
     )
+
+
+def test_a_layer_file_is_decompressed_once_per_array_not_once_per_gene(tmp_path):
+    """The bug that made the first H1 runs cost 90 GB, pinned so it cannot come back.
+
+    ``np.load`` on an ``.npz`` is lazy, and indexing the handle decompresses the whole array
+    again. Written the natural way — ``handle["emb"][row]`` inside a comprehension over genes —
+    an 18,500-row layer is decompressed 18,500 times. The guard is a count of how many times each
+    stored array is fetched: three fetches total, one per array, whatever the gene count.
+    """
+    path = tmp_path / "layer.npz"
+    n, d = 50, 4
+    np.savez_compressed(
+        path,
+        emb=np.arange(n * d, dtype=np.float32).reshape(n, d),
+        genes=np.array([f"G{i}" for i in range(n)]),
+        have=np.array([i % 5 != 0 for i in range(n)]),
+    )
+
+    fetches: list[str] = []
+    real_load = np.load
+
+    class CountingHandle:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getitem__(self, key):
+            fetches.append(key)
+            return self._inner[key]
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._inner.__exit__(*args)
+
+    def counting_load(*args, **kwargs):
+        return CountingHandle(real_load(*args, **kwargs))
+
+    np.load = counting_load
+    try:
+        layer = run_calibration.load_layer(str(path))
+    finally:
+        np.load = real_load
+
+    assert len(fetches) == 3, f"decompressed {len(fetches)} times for {n} genes"
+    assert len(layer) == n - n // 5
+    np.testing.assert_allclose(layer["G7"], [28.0, 29.0, 30.0, 31.0])
+    assert "G0" not in layer  # have=False rows are left out

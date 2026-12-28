@@ -75,6 +75,31 @@ METRIC_ORDER = [
 ]
 
 
+def load_layer(path: str) -> dict[str, np.ndarray]:
+    """A knowledge layer's ``.npz`` as ``{gene: vector}``, reading each stored array once.
+
+    Reading once is the whole point of this function existing rather than being three lines at the
+    call site. An ``NpzFile`` is lazy: ``handle["emb"]`` decompresses the entire array and returns
+    a fresh copy *every time it is indexed*. The natural-looking comprehension —
+    ``{gene: handle["emb"][row] for row, gene in ...}`` — therefore decompresses an 18,500-row
+    array once per gene. On a 4,000-row stand-in that is 2,800x slower than reading once, and on
+    the real STRING file it is what made this measurement take minutes and climb past 90 GB with
+    under 2 GB of data to hold.
+
+    The same idiom is in ``run_within_line.py`` and ``scripts/layer_matrix.py``, which are being
+    changed on other branches; they are paying the same cost and should call this once they land.
+    """
+    with np.load(path, allow_pickle=False) as handle:
+        embeddings = handle["emb"]
+        genes = handle["genes"]
+        have = handle["have"]
+    return {
+        str(gene): embeddings[row]
+        for row, (gene, ok) in enumerate(zip(genes, have, strict=True))
+        if ok
+    }
+
+
 def _only(data: PopulationData, line: str, keys: list) -> PopulationData:
     """One line's populations over the given perturbations, and nothing else.
 
@@ -275,14 +300,7 @@ def main() -> int:
         if "=" not in item:
             raise SystemExit(f"--layers takes NAME=PATH, got {item!r}")
         name, _, path = item.partition("=")
-        with np.load(path, allow_pickle=False) as handle:
-            layers[name] = {
-                str(gene): handle["emb"][row]
-                for row, (gene, ok) in enumerate(
-                    zip(handle["genes"], handle["have"], strict=True)
-                )
-                if ok
-            }
+        layers[name] = load_layer(path)
     if not layers:
         layers = {"none": {}}
 

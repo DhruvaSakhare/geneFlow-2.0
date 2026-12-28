@@ -5,9 +5,11 @@ supersedes an earlier one, the earlier one is named.
 
 ## The one-paragraph version
 
-Two findings, and the second depends on the first. **One:** the 0.64 floor this project measured
-against all week was an artefact of a 50-cell control mean, which injects one shared component into
-every effect that a constant predicts perfectly; rebuilt from all the controls, KOLF2.1J's floor is
+Two findings, and the second depends on the first. **One:** the floor rises with how few control cells
+it is estimated from, because a small control mean injects one shared component into every effect
+that a constant predicts perfectly. The 0.64 figure came from my own 50-control builds; the grid
+configs cap controls at 10,000-20,000, where the floor is about 0.19 rather than 0.64 — inflated, but
+not by as much. The scale of every arm this week moved with that cap; rebuilt from all the controls, KOLF2.1J's floor is
 0.0384 and the best arm ties it. **Two:** once every line is rebuilt that way, what separates them is
 **cells per perturbation**. H1, with about a thousand cells behind each effect, is the only line whose
 measurement is more reproducible than a constant — ceiling 0.7047 — and it is the only line where a
@@ -118,7 +120,8 @@ cells.
 ## 5. SUPERSEDED: the 50-control four-line table
 
 **This table is kept deliberately.** Every number in it was computed against a fifty-cell control
-mean, so section 1 supersedes all of it. The gap between this table and section 2's is the evidence
+mean — a cap in my own effect exports, not in the grid configs, which cap at 10,000-20,000 — so
+section 1 supersedes all of it. The gap between this table and section 2's is the evidence
 for the control-noise finding rather than clutter, which is why it is labelled instead of deleted.
 
 Four lines, each fitted alone, predicting its own held-out genes, each with its own ceiling.

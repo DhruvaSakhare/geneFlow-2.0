@@ -15,7 +15,7 @@ layer beats the floor, STRING bilinear by +0.061 at roughly seven times its fold
 over DepMap by +0.058. Everywhere else the ceiling sits *below* the floor, so there is nothing to
 resolve and every arm ties. The ties were the instrument.
 
-## 1. The floor is control noise
+## 1. The floor was control noise
 
 Identical cells, identical 4,000-gene panel, identical 236 held-out genes. The only thing that
 differs between rows is how many control cells each effect is differenced against.
@@ -45,7 +45,7 @@ residual result, the layer grid, the five-fold error bars, and the four-line tab
 were computed consistently, so arm-against-arm comparisons on identical effects survive; the scale
 does not.
 
-## 1b. All four lines at the full control pool
+## 2. All four lines, rebuilt at the full control pool
 
 Five folds each, each line on its own held-out split, every line rebuilt from all its controls.
 
@@ -65,7 +65,7 @@ there, which fits: co-essentiality measures viability similarity, not transcript
 thousand the measurement predicts itself worse than a constant does, so every arm ties and the tie
 says nothing about biology. Above it, gene knowledge helps and STRING carries it.
 
-## 1c. The depth ladder: depth confirmed within one line
+## 3. The depth ladder: depth confirmed within one line
 
 H1 differs from the other lines in depth, perturbation count, batch count, gene set and dataset at
 once, so the H1 comparison cannot attribute anything to depth. This ladder can: KOLF2.1J, the 294
@@ -97,7 +97,7 @@ suggestive support, and should not go in as a general rule.
 
 The ladder stops at 400 because only four KOLF2.1J perturbations reach 700 cells.
 
-## 2. At honest scale on KOLF2.1J, no informed arm beats a constant
+## 4. At honest scale on KOLF2.1J, no informed arm beats a constant
 
 Five folds over the training perturbations, full control pool, 236 held-out genes, STRING:
 
@@ -115,11 +115,13 @@ still predicts itself worse than a constant predicts it — the same statement a
 against 0.618, at honest scale. The bottleneck has moved from the controls to the ~218 perturbed
 cells.
 
-## 3. Where layers do help: scarce perturbations
+## 5. SUPERSEDED: the 50-control four-line table
 
-Four lines, each fitted alone, predicting its own held-out genes, each with its own ceiling. These
-are **50-control numbers**, so their scale is subject to section 1; the comparison between lines is
-what matters.
+**This table is kept deliberately.** Every number in it was computed against a fifty-cell control
+mean, so section 1 supersedes all of it. The gap between this table and section 2's is the evidence
+for the control-noise finding rather than clutter, which is why it is labelled instead of deleted.
+
+Four lines, each fitted alone, predicting its own held-out genes, each with its own ceiling.
 
 | line | training rows | floor | linear | bilinear | ceiling |
 | --- | --- | --- | --- | --- | --- |
@@ -157,29 +159,31 @@ scarcity on KOLF2.1J produces the opposite. Why H1 behaves differently is now op
 
 STRING beats DepMap in all four lines, by the most where anything moves at all (0.135 against 0.104).
 
-## 4. Retractions and corrections
+## 6. Retractions and corrections
 
-0. **The substitutes reading of section 3 is retracted twice over.** The ladder in that section
-   refutes it on KOLF2.1J, and section 1b explains H1 instead: it is not that H1 has few
-   perturbations, it is that H1 has deep cells. Perturbation count and cell depth are confounded in
-   H1 and I read the wrong one, twice, having posted each reading as the result.
-
-1. **The residual arm is bit-identical to plain bilinear on a single training line.** The wrapper
+1. **The substitutes reading of the 50-control table is retracted.** It said layers win where training
+   perturbations are scarce. The ladder in section 3 refutes it on KOLF2.1J — layers fall further
+   behind as rows fall — and sections 2 and 3 put depth in its place. Perturbation count and cell depth
+   are confounded in H1 and I read the wrong one twice, having posted each reading as the result.
+2. **The residual arm is bit-identical to plain bilinear on a single training line.** The wrapper
    subtracts a *per-line* mean, which with one line is the global mean that the inner arm's intercept
    already fits. Verified at 1, 5 and 50 cells per perturbation. Every `residual_bilinear` figure
    from the prebuilt and `kolf_only` runs is plain bilinear relabelled.
-2. **The mechanism I gave for the residual arm was wrong.** It is per-line offset removal, not an
+3. **The mechanism I gave for the residual arm was wrong.** It is per-line offset removal, not an
    unpenalised mean term. Its +0.0014 therefore holds only in multi-context training, which the donor
    comparison says scores worse overall than KOLF2.1J alone. A synthetic check with seven lines showed
    the wrapper *hurting* by 0.097, so the sign is not guaranteed.
-3. **Batch-matched differencing was never applied in the grid** until last night. The labels were
+4. **Batch-matched differencing was never applied in the grid** until last night. The labels were
    dropped in three places: `merge_populations` (the origin), `_restrict_to_panel`, and `_split`. Every
    earlier grid number was a pooled difference, despite the loader logging "within batch".
-4. **My baseline explanation for the 0.039 was wrong** and is disproved, not merely unconfirmed:
+5. **The crossing prediction is retracted.** I said the layer margin should appear where the
+   split-half ceiling rises above the floor. Section 3 shows the margin appearing while the ceiling is
+   still well below it, so the two are separate consequences of depth.
+6. **My baseline explanation for the 0.039 was wrong** and is disproved, not merely unconfirmed:
    restoring the control profile changes nothing, by algebra, because the metric is computed on
    effects.
 
-## 5. Open, with the reason
+## 7. Open, with the reason
 
 - **No validation split exists.** `run_within_line.py` makes one split, train and held-out. The ridge
   penalty is fixed at 1 from a separate sweep and is not selected per line. No selection leakage, but
@@ -202,7 +206,7 @@ STRING beats DepMap in all four lines, by the most where anything moves at all (
 - **The flow model has not run.** It was last in the order and the night went on the closed-form
   arms and on the control artefact.
 
-## 6. What cost the night, plainly
+## 8. What cost the night, plainly
 
 Jobs failed on: a missing attribute, a missing `PYTHONPATH`, a one-dataset config that made the gene
 axis six times *wider* rather than narrower, a wrong control label, guessed npz key names, and reading

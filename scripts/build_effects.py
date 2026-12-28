@@ -76,6 +76,29 @@ def _cell_ids(handle: h5py.File) -> np.ndarray:
     return _categorical(obs, str(name))
 
 
+def _thin(values: np.ndarray, totals: np.ndarray, target: int, rng) -> np.ndarray:
+    """Binomially thin each cell's counts down to ``target``, leaving deeper cells alone.
+
+    What separates H1 from KOLF2.1J is not cells per perturbation -- the depth ladder ruled that
+    out -- but counts per CELL: H1's cells carry a median of 54,573 counts and 8,796 detected
+    genes against KOLF's 5,119 and 2,782. Thinning is how that is tested rather than asserted. A
+    cell sequenced to 54,573 counts and then thinned to 5,119 is a fair stand-in for a cell
+    sequenced to 5,119, because the shallower read is itself a binomial sample of the transcripts
+    present.
+
+    Thinning happens BEFORE normalisation, which is the whole point: the pipeline divides every
+    cell by its library size, so depth never reaches the arms as scale. It reaches them only as
+    sampling noise, and this is the only way to vary it.
+
+    Elementwise and so layout-independent: each count is drawn independently given its cell's
+    probability, so taking the values of one cell across several column slices gives the same
+    distribution as taking them in one row slice.
+    """
+    probability = np.minimum(1.0, target / np.maximum(totals, 1.0))
+    counts = np.rint(values).astype(np.int64)
+    return rng.binomial(counts, probability).astype(np.float64)
+
+
 def _accumulate(
     X,
     *,
@@ -115,7 +138,16 @@ def _accumulate(
                 block_totals[block_totals <= 0] = 1.0
             else:
                 block_totals = np.where(totals[rows] > 0, totals[rows], 1.0)
-            transformed = np.log1p(block[:, panel_cols] * (args.target_sum / block_totals)[:, None])
+            panel_values = block[:, panel_cols]
+            if args.downsample_counts:
+                panel_values = _thin(
+                    panel_values,
+                    np.repeat(block_totals[:, None], panel_values.shape[1], axis=1),
+                    args.downsample_counts,
+                    np.random.default_rng(args.seed + offset + start),
+                )
+                block_totals = np.minimum(block_totals, float(args.downsample_counts))
+            transformed = np.log1p(panel_values * (args.target_sum / block_totals)[:, None])
             for out_col in range(len(columns)):
                 sums[:, out_col] += np.bincount(
                     fine_of[rows], weights=transformed[:, out_col], minlength=n_fine
@@ -154,6 +186,14 @@ def _accumulate(
                     totals[offset + start : offset + stop],
                     1.0,
                 )
+            if args.downsample_counts:
+                values = _thin(
+                    values,
+                    block_totals[local_rows],
+                    args.downsample_counts,
+                    np.random.default_rng(args.seed + offset + start),
+                )
+                block_totals = np.minimum(block_totals, float(args.downsample_counts))
             scale = args.target_sum / block_totals
 
             within = cols < len(panel_position)
@@ -179,13 +219,24 @@ def _accumulate(
             "exists to avoid; add the column or use a dense or csr export."
         )
     safe_totals = np.where(totals > 0, totals, 1.0)
-    scale = args.target_sum / safe_totals
+    scale = args.target_sum / (
+        np.minimum(safe_totals, float(args.downsample_counts))
+        if args.downsample_counts
+        else safe_totals
+    )
     for out_col, (_, var_col) in enumerate(columns):
         lo, hi = int(indptr[var_col]), int(indptr[var_col + 1])
         if hi <= lo:
             continue
         rows = np.asarray(indices[lo:hi]) + offset
         values = np.asarray(data[lo:hi], dtype=np.float64)
+        if args.downsample_counts:
+            values = _thin(
+                values,
+                safe_totals[rows],
+                args.downsample_counts,
+                np.random.default_rng(args.seed + 104729 + out_col),
+            )
         # log1p per value, before any summing. Doing it after would compute a different quantity
         # that would still look like an expression level.
         transformed = np.log1p(values * scale[rows])
@@ -228,6 +279,24 @@ def main() -> int:
         "read in row blocks at full width and narrowed to the panel in memory.",
     )
     parser.add_argument("--target-sum", type=float, default=1e4)
+    parser.add_argument(
+        "--downsample-counts",
+        type=int,
+        default=0,
+        help="binomially thin each cell's counts down to this many before normalising, 0 to leave "
+        "them alone. This is the one knob that varies per-cell sequencing depth, which the "
+        "pipeline otherwise removes: every cell is divided by its library size, so depth never "
+        "reaches the arms as scale, only as sampling noise. H1's cells carry a median of 54,573 "
+        "counts against KOLF2.1J's 5,119, and the depth ladder has already ruled out cells per "
+        "perturbation, so thinning H1 to KOLF's depth is the test of whether per-cell depth is "
+        "what makes H1 the one line that resolves anything.",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=0,
+        help="seed for the thinning; it has no other effect, since everything else here is a sum",
+    )
     parser.add_argument("--min-cells", type=int, default=2)
     parser.add_argument(
         "--max-control-cells",

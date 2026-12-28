@@ -691,3 +691,62 @@ def test_disjoint_files_are_untouched(tmp_path: Path) -> None:
     panel.write_text(json.dumps(genes))
     _, log = _build(tmp_path, paths, panel, "disjoint.npz")
     assert "repeated across files" not in log
+
+
+# --------------------------------------------------------------------------------------------
+# Per-cell count thinning. This is the knob that tests whether H1's advantage is sequencing depth
+# per cell rather than cells per perturbation, so it has to do what it says and nothing else.
+
+
+def test_thinning_reduces_each_cell_to_the_requested_depth() -> None:
+    from scripts.build_effects import _thin
+
+    rng = np.random.default_rng(0)
+    values = np.full(4000, 20.0)
+    totals = np.full(4000, 80_000.0)
+    thinned = _thin(values, totals, 8_000, rng)
+    # p = 8,000 / 80,000, so 20 counts become about 2.
+    assert thinned.sum() == pytest.approx(values.sum() * 0.1, rel=0.05)
+    assert (thinned <= values).all()
+
+
+def test_thinning_leaves_a_cell_that_is_already_shallow_alone() -> None:
+    """A cell below the target must not be padded upward; the test is a floor, not a target."""
+    from scripts.build_effects import _thin
+
+    values = np.array([3.0, 1.0, 7.0])
+    totals = np.array([1_000.0, 1_000.0, 1_000.0])
+    assert list(_thin(values, totals, 50_000, np.random.default_rng(1))) == [3.0, 1.0, 7.0]
+
+
+def test_thinning_changes_the_effects_and_not_the_target_list(tmp_path: Path) -> None:
+    """Thinning must add noise, not drop perturbations: the comparison needs the same genes."""
+    path = tmp_path / "deep.h5ad"
+    rng = np.random.default_rng(5)
+    n = 160
+    counts = rng.poisson(40.0, size=(n, 6)).astype(np.float32)
+    targets = ["NTC"] * 80 + ["G1"] * 40 + ["G2"] * 40
+    _write_h5ad(path, counts, targets, ["b1"] * n, ["A", "B", "C", "D", "E", "F"])
+    panel = tmp_path / "panel.json"
+    panel.write_text(json.dumps(["A", "B", "C", "D", "E", "F"]))
+
+    def run(extra: list[str], out: str) -> dict:
+        done = subprocess.run(
+            [
+                sys.executable, "scripts/build_effects.py", str(path),
+                "--target-col", "gene_target", "--batch-col", "channel",
+                "--control-label", "NTC", "--var-key", "_index",
+                "--panel", str(panel), "--out", str(tmp_path / out),
+            ]
+            + extra,
+            capture_output=True, text=True, check=False,
+        )
+        assert done.returncode == 0, done.stderr[-2500:]
+        return dict(np.load(tmp_path / out, allow_pickle=False))
+
+    full = run([], "full.npz")
+    thin = run(["--downsample-counts", "30"], "thin.npz")
+    assert list(full["targets"]) == list(thin["targets"])
+    assert full["effects"].shape == thin["effects"].shape
+    # The same cells, read shallower: the effects must move.
+    assert not np.allclose(full["effects"], thin["effects"])

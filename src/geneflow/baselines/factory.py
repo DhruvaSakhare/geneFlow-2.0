@@ -34,6 +34,11 @@ MODEL_KINDS = (
     "residual_linear",
     "residual_bilinear",
     "nearest_neighbour",
+    # The graph itself, against a frozen embedding of the same graph. Both read their GeneGraph
+    # out of their own config block under "graph", because the graph is an external asset that
+    # takes minutes to parse and must be loaded once per run rather than once per fold.
+    "graph_neighbour",
+    "graph_net",
 )
 
 #: The baselines alone, for sweeps that run the floor on every fold.
@@ -134,6 +139,49 @@ def build_baseline(
             basis=options.get("basis", "pca"),
             fallback=options.get("fallback", "error"),
             seed=seed,
+        )
+
+    if kind in ("graph_neighbour", "graph_net"):
+        from geneflow.conditioning.graph import GeneGraph
+
+        graph = options.get("graph")
+        if not isinstance(graph, GeneGraph):
+            raise ValueError(
+                f"the {kind} baseline needs a GeneGraph under cfg[{kind!r}]['graph']; load it "
+                "once with geneflow.conditioning.graph.load_string_graph and pass the object, "
+                "since reparsing STRING per fold costs minutes a fold"
+            )
+        if kind == "graph_neighbour":
+            from geneflow.baselines.graph import GraphNeighbourPredictor
+
+            return GraphNeighbourPredictor(
+                graph=graph,
+                tau=float(options.get("tau", 1.0)),
+                hops=int(options.get("hops", 1)),
+                seed=seed,
+            )
+        from geneflow.baselines.graph import GraphNetPredictor
+
+        node_features = options.get("node_features", "embedding")
+        return GraphNetPredictor(
+            graph=graph,
+            gene_features=gene_features if node_features == "embedding" else None,
+            node_features=node_features,
+            rank=int(options.get("rank", 10)),
+            hidden_dim=int(options.get("hidden_dim", 64)),
+            out_dim=int(options.get("out_dim", 64)),
+            n_layers=int(options.get("n_layers", 2)),
+            dropout=float(options.get("dropout", 0.1)),
+            weight_decay=float(options.get("weight_decay", 1e-2)),
+            max_epochs=int(options.get("max_epochs", 400)),
+            patience=int(options.get("patience", 40)),
+            val_fraction=float(options.get("val_fraction", 0.2)),
+            lr=float(options.get("lr", 3e-3)),
+            # A trained arm's own seed may be set per fold, so that the fold spread carries the
+            # variation from initialisation as well as from the training set. The closed-form
+            # arms are unaffected either way: their fit is deterministic and the seed reaches
+            # only the cell resampling.
+            seed=int(options.get("seed", seed)),
         )
 
     source = options.get("similarity", "effect")

@@ -31,6 +31,7 @@ import numpy as np
 if str(Path(__file__).resolve().parent.parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from geneflow.conditioning.graph import CLEAN_CHANNELS
 from geneflow.data.gene_lists import read_gene_list
 from geneflow.models.predictor import ExperimentKey, PopulationData
 from geneflow.utils.logging import configure_logging, get_logger
@@ -127,6 +128,67 @@ def main() -> int:
         type=int,
         default=3,
         help="folds of the inner penalty selection, over training perturbations only",
+    )
+    parser.add_argument(
+        "--arm-grid",
+        action="append",
+        default=None,
+        metavar="ARM=V1,V2",
+        help="repeatable; the penalty grid for ONE arm, overriding --ridge-grid. The arms do not "
+        "share a parameter: the closed-form arms take a ridge penalty, graph_neighbour takes a "
+        "shrinkage denominator in units of summed edge confidence, and a ridge grid is not a "
+        "sensible shrinkage grid. Each arm's inner cross-validation runs over its own grid and "
+        "scores only itself, so an arm with a single value costs no inner fits at all.",
+    )
+    parser.add_argument(
+        "--string-links",
+        default=None,
+        help="STRING links file, for the graph arms. Pass the protein.links.DETAILED file when "
+        "restricting channels.",
+    )
+    parser.add_argument("--string-info", default=None, help="STRING protein.info; found beside links")
+    parser.add_argument(
+        "--string-channels",
+        nargs="+",
+        default=list(CLEAN_CHANNELS),
+        help="STRING evidence channels to keep. The default is experimental+database. This is NOT "
+        "a tuning knob: text-mining is built from the literature and co-expression from public "
+        "expression compendia, and the Perturb-seq atlases scored here are in both, so an edge "
+        "resting on those channels can encode the measurement the model is asked to predict. "
+        "Pass `combined` to use STRING's own combined score and accept that leak.",
+    )
+    parser.add_argument("--string-min-score", type=int, default=700)
+    parser.add_argument(
+        "--graph-hops",
+        type=int,
+        default=1,
+        help="hops the graph_neighbour arm reaches. 2 is the cheap stand-in for message passing, "
+        "and is worth having beside the GNN: if two hops closes the gap, depth rather than "
+        "learning is what the network contributed.",
+    )
+    parser.add_argument(
+        "--gnn-node-features",
+        default="embedding",
+        choices=["embedding", "learned"],
+        help="what a GNN node starts as. 'embedding' seeds each node with its frozen vector from "
+        "--layers, so the GNN is strictly the embedding plus propagation; 'learned' gives each "
+        "node a free row, so the graph is the only thing carrying information between genes.",
+    )
+    parser.add_argument("--gnn-out-dim", type=int, default=64)
+    parser.add_argument("--gnn-hidden-dim", type=int, default=64)
+    parser.add_argument("--gnn-layers", type=int, default=2)
+    parser.add_argument("--gnn-dropout", type=float, default=0.1)
+    parser.add_argument("--gnn-weight-decay", type=float, default=1e-2)
+    parser.add_argument("--gnn-max-epochs", type=int, default=400)
+    parser.add_argument("--gnn-patience", type=int, default=40)
+    parser.add_argument(
+        "--gnn-fold-seeds",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="seed the GNN differently per fold, so the reported spread carries the variation "
+        "from initialisation as well as from the training set. On by default because under-"
+        "reporting a network's spread is the worse error. The closed-form arms are unaffected: "
+        "their fit is deterministic and the seed reaches only the cell resampling.",
     )
     parser.add_argument("--folds", type=int, default=1)
     parser.add_argument("--seed", type=int, default=0)
@@ -273,6 +335,37 @@ def main() -> int:
             float(np.mean(baseline)),
             len(baseline),
         )
+    graph = None
+    graph_kinds = [k for k in args.kinds if k.startswith("graph_")]
+    if graph_kinds:
+        if not args.string_links:
+            raise SystemExit(
+                f"{graph_kinds} need --string-links; the graph is an external asset and building "
+                "one from the embedding would be the thing these arms exist to test against"
+            )
+        from geneflow.conditioning.graph import load_string_graph
+
+        channels = (
+            None
+            if list(args.string_channels) == ["combined"]
+            else tuple(args.string_channels)
+        )
+        # Loaded once for the whole run. Reparsing STRING costs minutes, and with five folds and
+        # an inner selection it would be parsed dozens of times.
+        graph = load_string_graph(
+            args.string_links,
+            min_score=args.string_min_score,
+            info_path=args.string_info,
+            channels=channels,
+        )
+        logger.info(
+            "graph: %d nodes, %d edges, channels %s at or above %d",
+            graph.n_genes,
+            graph.n_edges,
+            "combined" if channels is None else "+".join(channels),
+            args.string_min_score,
+        )
+
     layers: dict[str, dict[str, np.ndarray]] = {}
     for item in args.layers:
         if "=" not in item:
@@ -321,13 +414,49 @@ def main() -> int:
             for fold in range(args.folds)
         ]
 
-    def _cfg(penalty: float) -> dict[str, dict[str, object]]:
+    per_arm_grid: dict[str, list[float]] = {}
+    for item in args.arm_grid or []:
+        if "=" not in item:
+            raise SystemExit(f"--arm-grid takes ARM=V1,V2, got {item!r}")
+        arm, _, values = item.partition("=")
+        if arm not in args.kinds:
+            raise SystemExit(
+                f"--arm-grid names {arm!r}, which is not in --kinds {list(args.kinds)}"
+            )
+        per_arm_grid[arm] = [float(v) for v in values.split(",") if v.strip()]
+        if not per_arm_grid[arm]:
+            raise SystemExit(f"--arm-grid for {arm!r} is empty")
+
+    def _grid_for(arm: str) -> list[float]:
+        return per_arm_grid.get(arm, list(args.ridge_grid or [1.0]))
+
+    def _cfg(penalty: float, fold: int = 0) -> dict[str, dict[str, object]]:
         """Arm options at one penalty. The bilinear arm calls it `ridge`, the linear one `alpha`,
-        and they are the same quantity: the coefficient on the identity added to the Gram."""
+        and they are the same quantity: the coefficient on the identity added to the Gram. The
+        graph arms do NOT share that parameter -- graph_neighbour's is a shrinkage denominator and
+        the GNN's is a weight decay fixed by --gnn-weight-decay -- which is why each arm selects
+        over its own grid."""
         return {
             "bilinear": {"fallback": "bias", "ridge": float(penalty)},
             "linear": {"fallback": "global", "alpha": float(penalty)},
             "mean_effect": {"per_line": True},
+            "graph_neighbour": {
+                "graph": graph,
+                "tau": float(penalty),
+                "hops": args.graph_hops,
+            },
+            "graph_net": {
+                "graph": graph,
+                "node_features": args.gnn_node_features,
+                "out_dim": args.gnn_out_dim,
+                "hidden_dim": args.gnn_hidden_dim,
+                "n_layers": args.gnn_layers,
+                "dropout": args.gnn_dropout,
+                "weight_decay": args.gnn_weight_decay,
+                "max_epochs": args.gnn_max_epochs,
+                "patience": args.gnn_patience,
+                "seed": args.seed + (fold if args.gnn_fold_seeds else 0),
+            },
         }
 
     def _score(
@@ -335,8 +464,15 @@ def main() -> int:
         score_names: list[str],
         features: dict[str, np.ndarray],
         penalty: float,
+        kinds: tuple[str, ...] | None = None,
+        fold: int = 0,
     ) -> dict[str, float]:
-        """delta_pearson per arm, fitting on one set of perturbations and scoring on another."""
+        """delta_pearson per arm, fitting on one set of perturbations and scoring on another.
+
+        ``kinds`` narrows which arms are built, so an inner selection over one arm's grid does not
+        pay to fit the others. Per-arm results are unchanged by the narrowing: each arm is fitted
+        on the same rows from the same features at the same penalty either way.
+        """
         scored = run_baselines(
             _population(
                 effects[[index[t] for t in fit_names]], fit_names, genes, baseline
@@ -345,9 +481,9 @@ def main() -> int:
                 effects[[index[t] for t in score_names]], score_names, genes, baseline
             ),
             LINE,
-            cfg=_cfg(penalty),
+            cfg=_cfg(penalty, fold),
             gene_features=features,
-            kinds=tuple(args.kinds),
+            kinds=tuple(kinds if kinds is not None else args.kinds),
             target_genes=sorted(score_names),
             n_cells=1,
             top_k=50,
@@ -361,7 +497,7 @@ def main() -> int:
         return out
 
     def _select_penalty(
-        pool: list[str], features: dict[str, np.ndarray]
+        pool: list[str], features: dict[str, np.ndarray], fold: int = 0
     ) -> dict[str, float]:
         """Choose each arm's penalty by cross-validation INSIDE ``pool``.
 
@@ -369,28 +505,31 @@ def main() -> int:
         enters the choice. Returns one penalty per arm: the arms have different effective
         dimensionalities at the same feature width -- the bilinear one regularises a rank-10
         basis as well as the embedding -- so forcing them to share a value would hand one of them
-        a penalty chosen for the other.
+        a penalty chosen for the other. Each arm selects over its OWN grid and is scored alone,
+        which is also what keeps a trained arm out of the other arms' inner fits.
         """
-        grid = args.ridge_grid or [1.0]
-        if len(grid) == 1:
-            return dict.fromkeys(args.kinds, float(grid[0]))
         slots = np.random.default_rng(args.seed + 991).permutation(len(pool)) % args.inner_folds
-        per_penalty: dict[float, dict[str, list[float]]] = {}
-        for penalty in grid:
-            for inner in range(args.inner_folds):
-                fit_names = [n for n, s_ in zip(pool, slots, strict=True) if s_ != inner]
-                score_names = [n for n, s_ in zip(pool, slots, strict=True) if s_ == inner]
-                if len(fit_names) < 2 or not score_names:
-                    continue
-                for arm, value in _score(fit_names, score_names, features, penalty).items():
-                    per_penalty.setdefault(penalty, {}).setdefault(arm, []).append(value)
         chosen: dict[str, float] = {}
         for arm in args.kinds:
-            scores = {
-                penalty: float(np.mean(rows[arm]))
-                for penalty, rows in per_penalty.items()
-                if rows.get(arm) and np.isfinite(np.mean(rows[arm]))
-            }
+            grid = _grid_for(arm)
+            if len(grid) == 1:
+                chosen[arm] = float(grid[0])
+                continue
+            scores: dict[float, float] = {}
+            for penalty in grid:
+                values: list[float] = []
+                for inner in range(args.inner_folds):
+                    fit_names = [n for n, s_ in zip(pool, slots, strict=True) if s_ != inner]
+                    score_names = [n for n, s_ in zip(pool, slots, strict=True) if s_ == inner]
+                    if len(fit_names) < 2 or not score_names:
+                        continue
+                    value = _score(
+                        fit_names, score_names, features, penalty, kinds=(arm,), fold=fold
+                    ).get(arm)
+                    if value is not None:
+                        values.append(value)
+                if values and np.isfinite(np.mean(values)):
+                    scores[penalty] = float(np.mean(values))
             chosen[arm] = max(scores, key=scores.get) if scores else float(grid[0])
         return chosen
 
@@ -400,20 +539,33 @@ def main() -> int:
         logger.info("%s covers %d of %d held-out genes", name, covered, len(test_names))
         per_fold: dict[str, list[float]] = {}
         picked: dict[str, list[float]] = {}
-        for fold_names in _folds(train_names):
+        for fold_number, fold_names in enumerate(_folds(train_names)):
             # Selected inside the fold, not once over all of the training rows: a penalty chosen
             # on rows that a later fold does not see would make the fold spread understate how
             # much the answer depends on the training set, which is the one thing it measures.
-            penalties = _select_penalty(fold_names, features)
+            penalties = _select_penalty(fold_names, features, fold=fold_number)
             for arm, value in penalties.items():
                 picked.setdefault(arm, []).append(value)
             # One call per distinct penalty, each reporting only the arms that chose it.
             for penalty in sorted(set(penalties.values())):
                 wanted = [a for a, p_ in penalties.items() if p_ == penalty]
-                scored = _score(fold_names, test_names, features, penalty)
+                scored = _score(
+                    fold_names, test_names, features, penalty, kinds=tuple(wanted), fold=fold_number
+                )
                 for arm in wanted:
                     if arm in scored:
                         per_fold.setdefault(arm, []).append(scored[arm])
+        # An arm that could not be built is skipped with a warning by run_baselines, which would
+        # leave it out of the table -- and a table missing an arm reads exactly like an arm that
+        # lost. Refuse instead.
+        absent = [k for k in args.kinds if k not in per_fold]
+        if absent:
+            raise SystemExit(
+                f"these arms produced no score on layer {name!r}: {absent}. They were skipped "
+                "rather than failing, which usually means a missing asset -- a graph arm with no "
+                "--string-links, or a feature-based arm whose layer covers nothing. Fix the "
+                "asset; do not report the table without them."
+            )
         for arm, values in per_fold.items():
             spread = float(np.std(values)) if len(values) > 1 else float("nan")
             chosen = picked.get(arm, [])

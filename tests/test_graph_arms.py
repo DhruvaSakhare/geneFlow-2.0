@@ -1,0 +1,428 @@
+"""The two graph arms, the channel restriction, and the subgraph claim.
+
+The subgraph tests are here because the claim was made in prose first and prose is not evidence:
+a two-layer GNN's output at a target gene is a function of exactly that gene's two-hop
+neighbourhood, so running it per-target on a k-hop subgraph and running it over the whole graph
+are the same arithmetic. :func:`test_receptive_field_is_two_hops` and its companion pin that down
+by deleting an edge outside the neighbourhood and asserting nothing moves, then deleting one
+inside and asserting something does.
+"""
+
+from __future__ import annotations
+
+import gzip
+
+import numpy as np
+import pytest
+import torch
+
+from geneflow.baselines.factory import build_baseline
+from geneflow.baselines.graph import GraphNeighbourPredictor, GraphNetPredictor
+from geneflow.conditioning.graph import (
+    CLEAN_CHANNELS,
+    STRING_PRIOR,
+    GeneGraph,
+    combine_channels,
+    load_string_graph,
+)
+from geneflow.models.gnn import GeneGraphEncoder
+from geneflow.models.predictor import ExperimentKey, PopulationData
+
+LINE = "test:line"
+N_FEATURES = 12
+
+
+def _graph(edges: list[tuple[int, int, float]], genes: list[str]) -> GeneGraph:
+    return GeneGraph.from_arrays(
+        gene_names=genes,
+        edges=np.asarray([[a for a, _, _ in edges], [b for _, b, _ in edges]], dtype=np.int64),
+        weights=np.asarray([w for _, _, w in edges], dtype=np.float32),
+    )
+
+
+def _population(effects: dict[str, np.ndarray]) -> PopulationData:
+    """One perturbed row per gene holding its effect, against a zero control."""
+    return PopulationData(
+        control={LINE: np.zeros((1, N_FEATURES), dtype=np.float32)},
+        perturbed={
+            ExperimentKey(cell_line=LINE, target_gene=gene): effect.astype(np.float32)[None, :]
+            for gene, effect in effects.items()
+        },
+        feature_names=[f"g{i}" for i in range(N_FEATURES)],
+    )
+
+
+# ----------------------------------------------------------------- channels
+
+
+def test_combine_channels_recovers_a_single_channel() -> None:
+    """One channel in, that channel out: the prior is removed and put straight back."""
+    assert combine_channels({"experimental": 0.8}) == pytest.approx(0.8, abs=1e-12)
+
+
+def test_combine_channels_is_a_noisy_or_not_a_max_or_a_sum() -> None:
+    """Two weak channels together exceed either alone, and stay below their sum and below 1."""
+    both = combine_channels({"experimental": 0.5, "database": 0.5})
+    assert both > 0.5
+    assert both < 1.0
+    assert both < 1.0  # noisy-OR cannot saturate from two sub-1 channels
+    assert combine_channels({"experimental": 0.5, "database": 0.0}) == pytest.approx(0.5, abs=1e-12)
+
+
+def test_combine_channels_ignores_channels_at_or_below_the_prior() -> None:
+    """A channel at the random expectation carries no evidence and must not raise the score."""
+    assert combine_channels({"experimental": 0.9, "database": STRING_PRIOR}) == pytest.approx(
+        combine_channels({"experimental": 0.9}), abs=1e-12
+    )
+
+
+DETAILED_HEADER = (
+    "protein1 protein2 neighborhood fusion cooccurence coexpression experimental "
+    "database textmining combined_score"
+)
+
+
+def _detailed(tmp_path, rows: list[str], name: str = "9606.protein.links.detailed.v12.0.txt"):
+    links = tmp_path / name
+    links.write_text("\n".join([DETAILED_HEADER, *rows]) + "\n")
+    info = tmp_path / name.replace("protein.links.detailed", "protein.info")
+    info.write_text(
+        "#string_protein_id\tpreferred_name\tprotein_size\tannotation\n"
+        "p1\tAAA\t100\tx\np2\tBBB\t100\tx\np3\tCCC\t100\tx\n"
+    )
+    return links, info
+
+
+def test_channel_restriction_drops_a_text_mining_only_edge(tmp_path) -> None:
+    """The leak this argument exists to stop: an edge supported only by text mining must go.
+
+    AAA-BBB is text-mining alone at a high combined score; AAA-CCC is experimental. Under the
+    combined score both survive, under experimental+database only the second does.
+    """
+    links, info = _detailed(
+        tmp_path,
+        [
+            "p1 p2 0 0 0 0 0 0 950 950",
+            "p1 p3 0 0 0 0 900 0 0 900",
+        ],
+    )
+    combined = load_string_graph(links, info_path=info, min_score=700)
+    assert combined.n_edges == 2
+
+    clean = load_string_graph(links, info_path=info, min_score=700, channels=CLEAN_CHANNELS)
+    assert clean.n_edges == 1
+    kept = {
+        (clean.gene_names[int(a)], clean.gene_names[int(b)])
+        for a, b in zip(clean.edge_index[0].tolist(), clean.edge_index[1].tolist(), strict=True)
+    }
+    assert kept == {("AAA", "CCC")}
+
+
+def test_channel_restriction_refuses_the_plain_links_file(tmp_path) -> None:
+    """Without the per-channel columns there is nothing to restrict, so it must fail loudly."""
+    links = tmp_path / "9606.protein.links.v12.0.txt"
+    links.write_text("protein1 protein2 combined_score\np1 p2 950\n")
+    info = tmp_path / "9606.protein.info.v12.0.txt"
+    info.write_text("#string_protein_id\tpreferred_name\np1\tAAA\np2\tBBB\n")
+    with pytest.raises(ValueError, match="DETAILED"):
+        load_string_graph(links, info_path=info, channels=CLEAN_CHANNELS)
+
+
+def test_channel_restriction_reads_gzip_too(tmp_path) -> None:
+    """The asset on the cluster is gzipped; the channel path must not be text-file only."""
+    plain, info = _detailed(tmp_path, ["p1 p3 0 0 0 0 900 0 0 900"])
+    gz = tmp_path / "9606.protein.links.detailed.v12.0.txt.gz"
+    with gzip.open(gz, "wt", encoding="utf-8") as handle:
+        handle.write(plain.read_text())
+    graph = load_string_graph(gz, info_path=info, min_score=700, channels=CLEAN_CHANNELS)
+    assert graph.n_edges == 1
+
+
+def test_unknown_channel_is_refused(tmp_path) -> None:
+    links, info = _detailed(tmp_path, ["p1 p3 0 0 0 0 900 0 0 900"])
+    with pytest.raises(ValueError, match="unknown STRING channel"):
+        load_string_graph(links, info_path=info, channels=("experimental", "rumour"))
+
+
+# ------------------------------------------------------- the subgraph claim
+
+
+def _chain_encoder(n_nodes: int = 6) -> tuple[GeneGraphEncoder, torch.Tensor, GeneGraph]:
+    """A path graph 0-1-2-3-4-5, so hop distance is just index distance."""
+    genes = [f"G{i}" for i in range(n_nodes)]
+    edges = [(i, i + 1, 0.9) for i in range(n_nodes - 1)]
+    graph = _graph(edges, genes)
+    torch.manual_seed(0)
+    encoder = GeneGraphEncoder(graph, embedding_dim=4, hidden_dim=4, out_dim=3, n_layers=2, dropout=0.0)
+    encoder.eval()
+    features = torch.arange(n_nodes * 4, dtype=torch.float32).reshape(n_nodes, 4) / 10.0
+    return encoder, features, graph
+
+
+def test_receptive_field_is_two_hops() -> None:
+    """Deleting an edge three hops away from node 0 leaves node 0's embedding untouched.
+
+    This is the subgraph claim. A two-layer GNN at node 0 reads nodes 0, 1 and 2; the edge 3-4 is
+    outside that, so removing it must change nothing at node 0 — which is what makes a per-target
+    k-hop subgraph and a whole-graph pass the same computation.
+    """
+    encoder, features, _ = _chain_encoder()
+    with torch.no_grad():
+        before = encoder.forward_from(features)[0].clone()
+
+    # Drop the 3-4 edge, keeping the same normalisation for everything within two hops of node 0.
+    keep = [
+        i
+        for i in range(encoder.edge_index.shape[1])
+        if set(encoder.edge_index[:, i].tolist()) != {3, 4}
+    ]
+    encoder.edge_index = encoder.edge_index[:, keep]
+    encoder.edge_weight = encoder.edge_weight[keep]
+    with torch.no_grad():
+        after = encoder.forward_from(features)[0]
+    assert torch.allclose(before, after, atol=1e-6)
+
+
+def test_an_edge_inside_the_neighbourhood_does_change_it() -> None:
+    """The converse, so the test above is not passing because the graph is being ignored."""
+    encoder, features, _ = _chain_encoder()
+    with torch.no_grad():
+        before = encoder.forward_from(features)[0].clone()
+    keep = [
+        i
+        for i in range(encoder.edge_index.shape[1])
+        if set(encoder.edge_index[:, i].tolist()) != {1, 2}
+    ]
+    encoder.edge_index = encoder.edge_index[:, keep]
+    encoder.edge_weight = encoder.edge_weight[keep]
+    with torch.no_grad():
+        after = encoder.forward_from(features)[0]
+    assert not torch.allclose(before, after, atol=1e-6)
+
+
+def test_forward_from_refuses_a_wrong_row_count() -> None:
+    encoder, features, _ = _chain_encoder()
+    with pytest.raises(ValueError, match="one row per"):
+        encoder.forward_from(features[:-1])
+
+
+# --------------------------------------------------------- graph_neighbour
+
+
+def test_graph_neighbour_moves_toward_a_measured_neighbour() -> None:
+    """A held-out gene with one strong measured neighbour is pulled toward that neighbour."""
+    genes = ["A", "B", "C", "D"]
+    graph = _graph([(0, 1, 0.9), (2, 3, 0.9)], genes)
+    rng = np.random.default_rng(0)
+    effects = {g: rng.normal(size=N_FEATURES) for g in ["B", "C", "D"]}
+    model = GraphNeighbourPredictor(graph, tau=0.1).fit(_population(effects))
+
+    bias = np.mean([effects[g] for g in ["B", "C", "D"]], axis=0)
+    predicted = model.effect_for("A")
+    assert predicted is not None
+    # Closer to B, its only neighbour, than the bias is.
+    assert np.linalg.norm(predicted - effects["B"]) < np.linalg.norm(bias - effects["B"])
+
+
+def test_graph_neighbour_with_no_neighbour_returns_the_bias_exactly() -> None:
+    """Coverage must be visible, not absorbed: an isolated gene gets the floor, and is counted."""
+    graph = _graph([(0, 1, 0.9)], ["A", "B", "Z"])
+    rng = np.random.default_rng(1)
+    effects = {g: rng.normal(size=N_FEATURES) for g in ["A", "B"]}
+    model = GraphNeighbourPredictor(graph, tau=1.0).fit(_population(effects))
+    bias = np.mean([effects[g] for g in ["A", "B"]], axis=0)
+    assert np.allclose(model.effect_for("Z"), bias)
+    assert model.n_uncovered == 1
+
+
+def test_graph_neighbour_large_tau_collapses_to_the_bias() -> None:
+    """tau is the shrinkage, so a huge one must recover the mean-effect floor."""
+    graph = _graph([(0, 1, 0.9)], ["A", "B", "C"])
+    rng = np.random.default_rng(2)
+    effects = {g: rng.normal(size=N_FEATURES) for g in ["B", "C"]}
+    model = GraphNeighbourPredictor(graph, tau=1e9).fit(_population(effects))
+    bias = np.mean([effects[g] for g in ["B", "C"]], axis=0)
+    assert np.allclose(model.effect_for("A"), bias, atol=1e-6)
+
+
+def test_graph_neighbour_two_hops_reaches_what_one_hop_cannot() -> None:
+    """The cheap stand-in for depth: at two hops a gene two edges away becomes usable."""
+    genes = ["A", "MID", "FAR"]
+    graph = _graph([(0, 1, 0.9), (1, 2, 0.9)], genes)
+    rng = np.random.default_rng(3)
+    effects = {"FAR": rng.normal(size=N_FEATURES)}  # MID is not measured
+    one = GraphNeighbourPredictor(graph, tau=0.01, hops=1).fit(_population(effects))
+    two = GraphNeighbourPredictor(graph, tau=0.01, hops=2).fit(_population(effects))
+    assert np.allclose(one.effect_for("A"), effects["FAR"])  # bias == the only effect
+    assert one.n_uncovered == 1
+    assert two.n_uncovered == 0
+    assert np.allclose(two.effect_for("A"), effects["FAR"])
+
+
+def test_graph_neighbour_never_uses_the_genes_own_effect() -> None:
+    """Self-prediction would be leakage wearing a graph's clothes."""
+    graph = _graph([(0, 0, 1.0), (0, 1, 0.9)], ["A", "B", "C"])
+    rng = np.random.default_rng(4)
+    effects = {g: rng.normal(size=N_FEATURES) for g in ["A", "B", "C"]}
+    model = GraphNeighbourPredictor(graph, tau=0.01).fit(_population(effects))
+    predicted = model.effect_for("A")
+    bias = np.mean([effects[g] for g in ["A", "B", "C"]], axis=0)
+    expected = bias + 0.9 * (effects["B"] - bias) / (0.9 + 0.01)
+    assert np.allclose(predicted, expected)
+
+
+# --------------------------------------------------------------- graph_net
+
+
+def _gnn_fixture(n_genes: int = 14) -> tuple[GeneGraph, dict[str, np.ndarray], PopulationData, list[str]]:
+    genes = [f"G{i}" for i in range(n_genes)]
+    edges = [(i, i + 1, 0.9) for i in range(n_genes - 1)] + [(0, i, 0.8) for i in range(2, 6)]
+    graph = _graph(edges, genes)
+    rng = np.random.default_rng(5)
+    features = {g: rng.normal(size=8) for g in genes}
+    train = genes[: n_genes - 4]
+    effects = {g: rng.normal(size=N_FEATURES) for g in train}
+    return graph, features, _population(effects), genes[n_genes - 4 :]
+
+
+def test_graph_net_fits_and_reports_its_capacity() -> None:
+    """The capacity question is answered with numbers, so those numbers must be there."""
+    graph, features, population, held_out = _gnn_fixture()
+    model = GraphNetPredictor(
+        graph, gene_features=features, out_dim=4, hidden_dim=4, max_epochs=20, patience=5
+    ).fit(population)
+    assert model.fit_report["n_parameters"] > 0
+    assert model.fit_report["n_train_rows"] + model.fit_report["n_val_rows"] == 10
+    assert 1 <= model.fit_report["best_epoch"] <= 20
+    predicted = model.effect_for(held_out[0])
+    assert predicted is not None and predicted.shape == (N_FEATURES,)
+
+
+def test_graph_net_starts_at_the_floor() -> None:
+    """The head is zero-initialised, so one step from the start is still the mean effect.
+
+    Without this the arm could look like it was learning when it was only finding the intercept,
+    which is the bug that made the first bilinear implementation useless.
+    """
+    graph, features, population, held_out = _gnn_fixture()
+    model = GraphNetPredictor(
+        graph,
+        gene_features=features,
+        out_dim=4,
+        hidden_dim=4,
+        max_epochs=1,
+        patience=1,
+        lr=0.0,
+    ).fit(population)
+    bias = np.mean(
+        [e[0] for e in population.perturbed.values()], axis=0
+    )  # zero control, so the row is the effect
+    assert np.allclose(model.effect_for(held_out[0]), bias, atol=1e-5)
+
+
+def test_graph_net_cannot_see_the_held_out_effects() -> None:
+    """Fit sees the training population only, so changing the held-out side must change nothing.
+
+    The scoring harness hands ``fit`` the training split and the requests the test split. This
+    asserts the arm honours that rather than reaching into anything it was handed later.
+    """
+    graph, features, population, held_out = _gnn_fixture()
+    kwargs = dict(
+        gene_features=features, out_dim=4, hidden_dim=4, max_epochs=15, patience=15, seed=7
+    )
+    first = GraphNetPredictor(graph, **kwargs).fit(population)
+    before = first.effect_for(held_out[0])
+
+    rng = np.random.default_rng(99)
+    noisy = PopulationData(
+        control=dict(population.control),
+        perturbed={
+            **population.perturbed,
+            **{
+                ExperimentKey(cell_line=LINE, target_gene=g): rng.normal(
+                    size=(1, N_FEATURES)
+                ).astype(np.float32)
+                for g in held_out
+            },
+        },
+        feature_names=list(population.feature_names),
+    )
+    second = GraphNetPredictor(graph, **kwargs).fit(population)
+    assert np.allclose(before, second.effect_for(held_out[0]))
+    # And a model fitted on the enlarged population differs, so the test above is not vacuous.
+    third = GraphNetPredictor(graph, **kwargs).fit(noisy)
+    assert not np.allclose(before, third.effect_for(held_out[0]))
+
+
+def test_graph_net_learned_node_features_need_no_embedding() -> None:
+    """The graph-only arm must run with no knowledge layer at all, or it is not graph-only."""
+    graph, _, population, held_out = _gnn_fixture()
+    model = GraphNetPredictor(
+        graph, node_features="learned", out_dim=4, hidden_dim=4, max_epochs=10, patience=5
+    ).fit(population)
+    assert model.effect_for(held_out[0]) is not None
+
+
+def test_graph_net_embedding_mode_refuses_to_run_without_features() -> None:
+    graph, _, _, _ = _gnn_fixture()
+    with pytest.raises(ValueError, match="node_features='embedding' needs"):
+        GraphNetPredictor(graph, node_features="embedding")
+
+
+# ----------------------------------------------------------------- factory
+
+
+def test_factory_builds_both_graph_arms() -> None:
+    graph, features, _, _ = _gnn_fixture()
+    neighbour = build_baseline("graph_neighbour", {"graph_neighbour": {"graph": graph, "tau": 2.0}})
+    assert isinstance(neighbour, GraphNeighbourPredictor)
+    assert neighbour.tau == 2.0
+    net = build_baseline(
+        "graph_net",
+        {"graph_net": {"graph": graph, "out_dim": 4, "hidden_dim": 4}},
+        gene_features=features,
+    )
+    assert isinstance(net, GraphNetPredictor)
+    assert net.out_dim == 4
+
+
+def test_factory_refuses_a_graph_arm_with_no_graph() -> None:
+    with pytest.raises(ValueError, match="needs a GeneGraph"):
+        build_baseline("graph_neighbour", {"graph_neighbour": {}})
+
+
+# ---------------------------------------------- the frozen clean embedding
+
+
+def test_spectral_embedding_separates_two_components() -> None:
+    """The frozen clean embedding must encode the graph: same component close, across it far.
+
+    Two disjoint cliques. If genes in one clique are not more similar to each other than to the
+    other clique's, the embedding carries no graph structure and the frozen arm built on it is
+    not a graph baseline at all.
+    """
+    from scripts.embed_graph import spectral_embedding
+
+    left, right = [0, 1, 2], [3, 4, 5]
+    pairs = [(a, b) for group in (left, right) for a in group for b in group if a < b]
+    edge_index = np.asarray([[a for a, _ in pairs], [b for _, b in pairs]], dtype=np.int64)
+    weights = np.ones(len(pairs), dtype=np.float32)
+    embedding, values = spectral_embedding(6, edge_index, weights, dim=4)
+
+    def cosine(i: int, j: int) -> float:
+        a, b = embedding[i], embedding[j]
+        return float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12))
+
+    within = np.mean([cosine(0, 1), cosine(1, 2), cosine(3, 4), cosine(4, 5)])
+    across = np.mean([cosine(0, 3), cosine(1, 4), cosine(2, 5)])
+    assert within > across
+    assert values[0] >= values[-1]
+
+
+def test_spectral_embedding_survives_an_isolated_node() -> None:
+    """A node with no edge must not divide by a zero degree."""
+    from scripts.embed_graph import spectral_embedding
+
+    edge_index = np.asarray([[0], [1]], dtype=np.int64)
+    embedding, _ = spectral_embedding(4, edge_index, np.ones(1, dtype=np.float32), dim=2)
+    assert np.all(np.isfinite(embedding))

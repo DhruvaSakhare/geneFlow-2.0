@@ -152,21 +152,82 @@ class GeneGraph:
         )
 
 
+#: STRING's per-channel score columns in ``protein.links.detailed``, in file order.
+STRING_CHANNELS = (
+    "neighborhood",
+    "fusion",
+    "cooccurence",
+    "coexpression",
+    "experimental",
+    "database",
+    "textmining",
+)
+
+#: The channels that do not read the benchmark back to us. See :func:`load_string_graph`.
+CLEAN_CHANNELS = ("experimental", "database")
+
+#: STRING's random-expectation prior, used when recombining a subset of channels.
+STRING_PRIOR = 0.041
+
+
+def combine_channels(scores: dict[str, float], prior: float = STRING_PRIOR) -> float:
+    """Recombine a subset of STRING channels the way STRING combines all of them.
+
+    STRING does not add or average its channels: it corrects each for the random expectation that
+    any two proteins are associated, then takes a noisy-OR, then puts the prior back:
+
+        s' = (s - p) / (1 - p),   s = 1 - prod(1 - s'),   s = s * (1 - p) + p
+
+    Using a channel subset therefore means recomputing this on the subset, not reading the
+    combined column and hoping. Taking the maximum channel instead would systematically
+    understate a pair supported weakly by both channels, and summing would overstate it.
+
+    Args:
+        scores: ``{channel: score}`` on STRING's 0-1 scale. Channels absent or zero are ignored.
+        prior: The random expectation. STRING uses 0.041 for its combined score.
+
+    Returns:
+        The recombined score on the 0-1 scale.
+    """
+    product = 1.0
+    for value in scores.values():
+        if value <= 0:
+            continue
+        corrected = max(0.0, (value - prior) / (1.0 - prior))
+        product *= 1.0 - corrected
+    combined = 1.0 - product
+    return combined * (1.0 - prior) + prior if combined > 0 else 0.0
+
+
 def load_string_graph(
     path: str | Path,
     gene_names: list[str] | None = None,
     min_score: int = 700,
     info_path: str | Path | None = None,
     resolver: SymbolResolver | None = None,
+    channels: tuple[str, ...] | None = None,
 ) -> GeneGraph:
     """Load STRING as a :class:`GeneGraph`.
 
     Args:
-        path: STRING protein links file for the organism.
+        path: STRING protein links file for the organism. With ``channels`` this must be the
+            ``protein.links.detailed`` file, which is the only one carrying the per-channel
+            columns; the plain links file has the combined score alone.
         gene_names: Restrict to these genes, in this order. None keeps every node.
-        min_score: Minimum combined score, on STRING's 0-1000 scale. 700 is STRING's own "high
+        min_score: Minimum score, on STRING's 0-1000 scale. 700 is STRING's own "high
             confidence" cut; below it the graph gets dense enough that message passing smears
-            everything together.
+            everything together. With ``channels`` the threshold applies to the RECOMBINED score
+            over those channels, not to the combined column, so a 700 cut over two channels is a
+            far stricter cut than a 700 cut over all seven.
+        channels: Which evidence channels to keep, from :data:`STRING_CHANNELS`. None uses
+            STRING's own combined score.
+
+            **This is not a tuning knob.** The text-mining channel is built from the literature
+            and the co-expression channel from public expression compendia, and the Perturb-seq
+            atlases this project is benchmarked on are in both. An edge supported by those
+            channels can therefore encode the very measurement the model is asked to predict,
+            which inflates any score read off it. :data:`CLEAN_CHANNELS` — experimental and
+            database — is the subset that cannot, and is what any reported number should use.
     """
     links = Path(path)
     if info_path is None:
@@ -235,6 +296,15 @@ def load_string_graph(
             next_index += 1
         return row
 
+    if channels is not None:
+        unknown = [c for c in channels if c not in STRING_CHANNELS]
+        if unknown:
+            raise ValueError(
+                f"unknown STRING channel(s) {unknown}; expected a subset of {STRING_CHANNELS}"
+            )
+        if not channels:
+            raise ValueError("channels is empty, which would keep no evidence at all")
+
     with _open_maybe_gzip(links) as handle:
         header = handle.readline()
         if "combined_score" not in header:
@@ -242,11 +312,52 @@ def load_string_graph(
                 f"{links} does not look like a STRING protein.links file: its header is "
                 f"{header.strip()!r}"
             )
+        columns = header.split()
+        # The combined score is found by NAME, not at column 2. In protein.links it is the third
+        # column, but in protein.links.detailed column 2 is the neighborhood channel and the
+        # combined score is last. Reading index 2 of a detailed file silently scores every edge by
+        # one channel, which looks like a sparse graph rather than like a bug.
+        try:
+            combined_at = columns.index("combined_score")
+        except ValueError:  # pragma: no cover - guarded by the header check above
+            raise ValueError(f"{links} has no combined_score column; its columns are {columns}")
+        wanted: dict[str, int] = {}
+        if channels is not None:
+            missing = [c for c in channels if c not in columns]
+            if missing:
+                raise ValueError(
+                    f"{links} has no {missing} column(s), so the channels cannot be separated "
+                    f"from it. Its columns are {columns}. Channel filtering needs STRING's "
+                    "protein.links.DETAILED file; the plain links file carries only the combined "
+                    "score, and falling back to that would silently include text-mining and "
+                    "co-expression, which is the leak this argument exists to avoid."
+                )
+            wanted = {c: columns.index(c) for c in channels}
+            logger.info(
+                "STRING restricted to %s, recombined by noisy-OR at prior %g; the combined "
+                "column is ignored",
+                ", ".join(channels),
+                STRING_PRIOR,
+            )
         for line in handle:
             fields = line.split()
             if len(fields) < 3:
                 continue
-            score = int(fields[2])
+            if wanted:
+                if len(fields) <= max(wanted.values()):
+                    continue
+                score = int(
+                    round(
+                        1000
+                        * combine_channels(
+                            {c: int(fields[i]) / 1000.0 for c, i in wanted.items()}
+                        )
+                    )
+                )
+            else:
+                if len(fields) <= combined_at:
+                    continue
+                score = int(fields[combined_at])
             if score < min_score:
                 continue
             left = _row(fields[0])
@@ -266,8 +377,9 @@ def load_string_graph(
         )
 
     logger.info(
-        "STRING: %d edges at or above %d over %d genes; %d STRING symbols unresolved, "
+        "STRING (%s): %d edges at or above %d over %d genes; %d STRING symbols unresolved, "
         "%d renamed through the resolver",
+        "+".join(channels) if channels else "combined",
         len(rows),
         min_score,
         len(kept_names),

@@ -1,0 +1,141 @@
+# KOLF2.1J alone -- which the donor comparison says is the best configuration we have, not a
+# fallback. Fitting on this line's own training perturbations scored 0.646 against the floor's
+# 0.644, while every donor added made it monotonically worse, down to 0.236 with all of them.
+#
+# It is also what makes a higher cell cap affordable. Seven contexts at 250 cells per perturbation
+# is roughly 290 GB of perturbed matrices and OOM-killed four jobs at 224 GB; this line alone at
+# the same cap is about a quarter of that, and it is the only line being scored.
+#
+# SEVEN contexts: the five of configs/data/two_stage.yaml plus X-Atlas/Orion's HCT116 and
+# HEK293T. Kept as a separate file rather than as an edit to that one, so every number measured on
+# five contexts stays reproducible against the config that produced it.
+#
+# WHY THIS IS THE EXPERIMENT and not a rerun. The five contexts share only 2,598 distinct perturbed
+# genes between them. X-Atlas is genome-wide, so adding it multiplies the number of distinct genes
+# the knowledge-to-effect map is fitted on rather than only adding two donor lines. The closed-form
+# grid found that a constant mean-shift matches every informed arm on every mean-based metric; this
+# config is the cleanest test of whether that is a fact about the layers or a fact about having too
+# few training genes to learn a mapping from.
+#
+# WHAT THIS CHANGES ABOUT THE BENCHMARK, accepted deliberately. X-Atlas perturbs 272 of the 303
+# held-out genes, so once it is in training the held-out set is no longer "genes nobody has
+# perturbed" -- it becomes a cross-line transfer test. Both definitions stay runnable, since both
+# configs stay, but a number from this file is a claim about transfer and must be labelled as one.
+#
+# THE GENE AXIS NARROWS TO THE PANEL. The converted X-Atlas files carry exactly the 4,000 panel
+# genes, because the panel is what they were converted against. The axis is the intersection across
+# declared datasets, so declaring them pins it at those 4,000 and the HVG selection becomes a
+# no-op rather than a choice. That is intended -- it is the same panel the five-context basis was
+# built on -- but it means the basis cache key changes, and the seven-context basis must be fitted
+# rather than inherited.
+#
+# THE FLOOR MUST BE REFITTED, not carried across. With seven contexts the mean effect is estimated
+# from different data, so comparing a seven-context arm against the five-context floor would show
+# the baseline moving and read as the layers improving.
+
+# Both datasets of the two-stage regime, declared together so they share one gene axis.
+#
+# This is NOT joint training. Nothing here is concatenated and no gradient step sees both
+# datasets — that is configs/data/joint.yaml, which needs train.allow_mixed_units because it
+# makes the stronger claim. Each stage still loads exactly one of these, named by its own
+# `stages.<stage>.datasets`, and the reads are narrowed to the contexts that stage's split asks
+# for. Both are declared in one file for a single reason:
+#
+#   The latent basis is fitted once and reused by both stages, and the basis is defined over a
+#   gene panel, which is selected from the gene axis. geneflow.data.loaders builds that axis over
+#   every dataset the CONFIG declares, not over the ones a given split reads. If stage one
+#   declared only Replogle and stage two only KOLF2.1J, the two would land on different axes, the
+#   panel would differ, and the cached basis would be refused — or, worse without that check, the
+#   pretrained velocity field would be loaded into coordinates it was never trained in.
+#
+# The axis is the intersection, so declaring both can only narrow it; no dataset is ever handed a
+# column it did not measure. Replogle's two files already intersect to 7,226 genes from 8,563,
+# and intersecting with the atlas's 37,567 narrows that further. Losing coverage is the price of
+# a shared space, and it is paid once, here, in the open.
+#
+# Stage one deliberately uses replogle_pair, not the full three-context replogle_2022: the
+# genome-wide K562 file is 1.99M cells and 9,866 perturbations, and the per-group cap does not
+# bound the number of groups. Widen it once a run on this pair has finished.
+#
+# ONE DELIBERATE DEPARTURE from configs/data/kolf21j_atlas.yaml: `zscore_against_ntc` is OFF here,
+# so both stages are in log1p counts. The atlas config turns it on, and for a single-stage run on
+# the atlas alone that is the better unit — it is how the paper reads its own effects. Across two
+# stages it is not, for the same reason the basis is shared at all: a PCA fitted on log1p counts
+# and then applied to z-scored values is reading the columns in units they are not. The choice is
+# therefore between one unit family and one basis, and the regime needs the basis. Turning the
+# z-scoring back on means fitting a second basis, and then the pretrained weights are worthless;
+# that is a different experiment, not a flag.
+#
+# `stages.finetune` in configs/train/finetune.yaml still documents the z-score units. When this
+# file is the data layer, log1p is what both stages actually load, and
+# geneflow.training.stages.stage_units reports it per stage so the log says which is in force.
+
+# WHY THE INTERSECTION, decided on evidence rather than inherited (measured 2026-12-26, var only):
+#
+#   dataset          own genes   cumulative n     union
+#   replogle_pair        7,226          7,226     7,226
+#   gse264667            7,631          6,640     8,217
+#   vcc2025             18,080          6,209    18,641
+#   xatlas_orion        38,584          6,101    39,042
+#   kolf21j             37,567          6,100    39,061
+#
+# The worry was that intersecting many contexts would collapse the axis — making just RPE1 and
+# K562 comparable already cost a sixth of their genes. It does not. The marginal cost after the
+# first two datasets is almost nothing: the last three together cost 540 genes. Every dataset
+# individually overlaps the atlas at ~97.5%; the narrowness comes from Replogle and GSE264667,
+# which their own authors filtered to well-expressed genes, and those two agree about *which*
+# genes those are.
+#
+# So the intersection leaves 6,100 genes against a 4,000-gene panel — it is not the binding
+# constraint. Union-with-masking would add ~33,000 columns that most datasets never measured,
+# filled with a zero meaning "not observed" that trains as "not expressed", and buy nothing the
+# panel needs. Revisit only if the panel is ever widened past ~6,000.
+#
+# X-Atlas/Orion (HCT116, HEK293T) is deliberately NOT declared here yet. Its axis reads fine now,
+# but the cells are 3.4M and 4.5M across 109 and 223 parquet files, each file a single row group.
+# That read is the expensive unknown, and the context-scaling curve does not need it: five h5ad
+# contexts already give enough points. Add it once the curve on these is in.
+
+# BASIS DIRECTORY, and why it is not just "basis": a latent basis belongs to a *panel*, and the
+# panel follows from the set of datasets declared here. The first real pretrain declared two public
+# datasets (a 6,498-gene axis); adding H1 made it 6,100, and the 4,000-gene panel selected from it
+# differs by 2,364 genes. Job 31141852 was refused on exactly that, correctly — reusing the old
+# basis would have read those columns as genes they are not. The old directory still belongs to the
+# checkpoints trained against it, so it is kept rather than deleted, and this context set gets its
+# own. All four entries below share it, which is the point: both stages must land in one space.
+# Any future change to the declared datasets needs a new directory again.
+#
+# This is still a convention held by hand. The structural fix is to derive the basis filename from
+# the declared dataset set, so a collision is impossible rather than merely caught — worth doing,
+# but it renames the artefact for every config, so it is left for Dhruva to approve.
+
+datasets:
+  kolf21j:
+    data:
+      name: kolf21j
+      root: /work3/s225191/vcc/data/public/nourreddine_2024_kolf
+      format: h5ad
+      path: KOLF_Pan_Genome_QC_Filtered.h5ad
+      cell_line: KOLF2.1J
+      control_label: NTC                # 146,747 cells; NOT non-targeting
+      obs_keys:
+        target_gene: gene_target
+        cell_line: null
+        batch: channel   # the 10x lane (90), not the 3 experimental arms
+      var_keys:
+        index: symbol
+        ensembl_column: gene_ids
+        feature_space: symbol
+      read:
+        chunk_size: 5000
+        max_cells_per_group: 200        # the cap is what makes this file loadable at all
+        min_cells_per_group: 20
+      preprocessing:
+        target_sum: 1.0e4
+        log1p: true
+        n_highly_variable: 4000         # MUST match the entry above
+      latents:
+        basis: /work3/s225191/geneflow2/data/latents/basis_7ctx
+        cache: /work3/s225191/geneflow2/data/latents
+        key: auto
+

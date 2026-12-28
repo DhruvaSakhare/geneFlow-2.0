@@ -118,13 +118,17 @@ def test_a_config_on_disk_becomes_scored_baselines(atlas: Path) -> None:
     assert set(results) == {"control_mean", "additive", "nearest_neighbour"}
     for kind, scores in results.items():
         assert scores["n_perturbations"] == len(GENES), kind
-        assert np.isfinite(scores["wasserstein"]), kind
-        assert 0.0 <= scores["discrimination"] <= 1.0, kind
+        assert np.isfinite(scores["wasserstein_similarity"]), kind
+        assert 0.0 <= scores["pert_discrimination"] <= 1.0, kind
 
     # Pooling the training contexts should beat predicting the control, since the synthetic
     # effects are shared across contexts by construction.
     assert results["additive"]["delta_pearson"] > 0.5
-    assert results["additive"]["wasserstein"] < results["control_mean"]["wasserstein"]
+    # A similarity, so the better arm scores higher.
+    assert (
+        results["additive"]["wasserstein_similarity"]
+        > results["control_mean"]["wasserstein_similarity"]
+    )
     assert "delta_pearson" in format_scores(results)
 
 
@@ -201,8 +205,9 @@ def test_a_trained_checkpoint_can_be_scored_on_a_held_out_context(
     """Train, save, reload, score — the path that `evaluate_context` was a stub for.
 
     Until this worked there was no way to put a trained geneFlow run on the same footing as the
-    baselines, so there was nothing to compare against the 0.405 discrimination floor the STRING
-    lookup set. The assertion that matters is not the values, which are meaningless on synthetic
+    baselines, so there was nothing to compare against the 0.595 discrimination floor that the
+    STRING lookup set reaches (0.405 under the old lower-is-better convention). The assertion that
+    matters is not the values, which are meaningless on synthetic
     counts, but that the checkpoint is *self-contained*: a fresh process rebuilds the field at the
     right width, restores the conditioning the weights were trained against, and reuses the cached
     latent basis instead of fitting a new one.
@@ -252,7 +257,12 @@ def test_a_trained_checkpoint_can_be_scored_on_a_held_out_context(
     scores = evaluate_context(result.resume_from, cfg, "L3")
 
     assert latent_basis_path(cfg).stat().st_mtime == basis_mtime, "the basis was refitted"
-    for metric in ("wasserstein", "delta_pearson", "discrimination", "n_perturbations"):
+    for metric in (
+        "wasserstein_similarity",
+        "delta_pearson",
+        "pert_discrimination",
+        "n_perturbations",
+    ):
         assert metric in scores, f"{metric} missing; baselines report it and so must the model"
     assert scores["n_perturbations"] > 0
-    assert np.isfinite(scores["wasserstein"])
+    assert np.isfinite(scores["wasserstein_similarity"])

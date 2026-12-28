@@ -20,20 +20,28 @@ if TYPE_CHECKING:  # pragma: no cover
 
 def normalise_counts(
     counts: np.ndarray,
-    target_sum: float = 1e4,
+    target_sum: float | None = 1e4,
     log1p: bool = True,
 ) -> np.ndarray:
     """Library-size normalise counts, optionally log1p-transforming them.
 
     Args:
         counts: Raw counts, shape ``(n_cells, n_genes)``.
-        target_sum: Counts per cell after normalisation.
+        target_sum: Counts per cell after normalisation, or ``None`` to leave the counts alone.
+            ``None`` exists for cell-eval2's ``vcc2026`` profile, which pins
+            ``input_type="counts"`` and rejects fractional values: library-size scaling divides by
+            a per-cell total, so it makes integer counts fractional even with ``log1p`` off. Before
+            this, turning off ``log1p`` looked like it produced counts and did not, and the scorer
+            rejected the REAL side of the comparison rather than the prediction -- which reads as a
+            problem with the model's output when it is a problem with the data's units.
         log1p: Whether to apply ``log(1 + x)`` afterwards.
 
     Returns:
         The normalised matrix, same shape, dtype float32.
     """
     counts = np.asarray(counts, dtype=np.float32)
+    if target_sum is None:
+        return np.log1p(counts) if log1p else counts
     totals = counts.sum(axis=1, keepdims=True)
     totals[totals == 0] = 1.0
     out = counts * (target_sum / totals)
@@ -350,3 +358,100 @@ def filter_by_de_count(
         The surviving target genes, order preserved.
     """
     return [p for p in perturbations if n_degs.get(p, 0) >= min_degs]
+
+
+def select_genes_by_detectability(
+    controls: np.ndarray,
+    n_top: int,
+    gene_names: Sequence[str],
+    *,
+    min_mean: float = 0.1,
+    batches: Sequence[str] | None = None,
+) -> list[str]:
+    """A panel chosen for where a shift would be *visible*, from control cells alone.
+
+    The default panel is highly variable genes, a convention inherited from clustering, where the
+    goal is separating cell types. That is a different problem from this one. Two consequences,
+    both of which this function is a response to:
+
+    * **Selecting on variance picks noisy genes.** A gene that varies a lot between control cells
+      often varies for reasons unrelated to any perturbation -- cell cycle phase, stress, capture
+      depth. Those are precisely the genes in which a real shift is hardest to see, because the
+      shift has to clear that spread.
+    * **A gene that is high and FLAT is close to ideal**, not useless. Steady expression across
+      controls means a small denominator, so a knockdown-induced shift stands out. What cannot be
+      measured is a gene that is absent, or one whose control spread swallows any real change.
+
+    So the criterion is detectability rather than variability: expressed enough to measure, then
+    ranked by LOW dispersion relative to expression. The statistic is the coefficient of variation,
+    standard deviation over mean, which makes "stable for how bright it is" comparable across the
+    expression range -- a raw standard deviation would simply re-rank by brightness, since in count
+    data spread grows with the mean.
+
+    Using controls alone is also what makes the panel independent of the thing being measured. The
+    default path computes its variance over a matrix that stacks control AND perturbed cells, so it
+    partly selects genes that respond -- a mild leak of the kind of gene that moves, which inflates
+    every arm and the floor alike.
+
+    Args:
+        controls: Control cells only, shape ``(n_cells, n_genes)``. Passing perturbed cells here
+            defeats the purpose of the function.
+        n_top: Panel size. Fewer qualifying genes than this returns all that qualify.
+        gene_names: Columns of ``controls``.
+        min_mean: Detection floor on mean expression. A gene below it cannot carry a measurable
+            shift in either direction, so its dispersion is not worth ranking.
+        batches: Batch label per cell. Given, the statistic is computed within each batch and
+            averaged, so a gene that looks variable only because batches sit at different levels is
+            not penalised for that.
+
+    Returns:
+        The selected symbols, in the order they appear in ``gene_names`` -- matching
+        :func:`select_genes`, so two panels can be compared column by column.
+    """
+    controls = np.asarray(controls, dtype=np.float32)
+    if controls.ndim != 2:
+        raise ValueError(f"controls must be 2-D, got shape {controls.shape}")
+    if controls.shape[1] != len(gene_names):
+        raise ValueError(
+            f"controls has {controls.shape[1]} columns and {len(gene_names)} gene names"
+        )
+    if controls.shape[0] == 0:
+        raise ValueError(
+            "no control cells to select on. This function deliberately refuses to fall back to "
+            "the perturbed cells, since selecting on those is what it exists to avoid."
+        )
+
+    def dispersion(block: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        mean = block.mean(axis=0)
+        std = block.std(axis=0)
+        safe = np.where(mean > 0, mean, np.inf)  # an unexpressed gene gets infinite CV, so last
+        return mean, std / safe
+
+    if batches is not None:
+        labels = np.asarray(batches)
+        if len(labels) != controls.shape[0]:
+            raise ValueError(f"{len(labels)} batch labels for {controls.shape[0]} control cells")
+        means, cvs = [], []
+        for label in np.unique(labels):
+            block = controls[labels == label]
+            if block.shape[0] < 2:  # a single cell has no spread to measure
+                continue
+            mean, cv = dispersion(block)
+            means.append(mean)
+            cvs.append(cv)
+        if not means:
+            raise ValueError("no batch has two or more control cells, so no spread is measurable")
+        mean_expression = np.mean(means, axis=0)
+        coefficient = np.mean(cvs, axis=0)
+    else:
+        mean_expression, coefficient = dispersion(controls)
+
+    eligible = np.flatnonzero(mean_expression >= min_mean)
+    if eligible.size == 0:
+        raise ValueError(
+            f"no gene has mean control expression at or above {min_mean}; the floor is above the "
+            "data's range, which usually means the matrix is not in the units assumed"
+        )
+    # Lowest coefficient of variation first: stable for how brightly it is expressed.
+    ranked = eligible[np.argsort(coefficient[eligible], kind="stable")][:n_top]
+    return [str(gene_names[i]) for i in sorted(ranked)]

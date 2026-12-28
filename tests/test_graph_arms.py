@@ -625,3 +625,18 @@ def test_node2vec_embeds_two_components_apart() -> None:
     within = np.mean([emb[0] @ emb[1], emb[1] @ emb[2], emb[4] @ emb[5], emb[5] @ emb[6]])
     across = np.mean([emb[0] @ emb[4], emb[1] @ emb[5], emb[2] @ emb[6]])
     assert within > across
+
+
+def test_context_key_does_not_double_a_namespace_the_line_already_carries() -> None:
+    """A job read all three H1 h5ads correctly and then died because this key was doubled.
+
+    load_populations namespaces a multi-line dataset's contexts as dataset:line, but a single-line
+    config can arrive with the line already namespaced, and prefixing unconditionally produced
+    `vcc2025:vcc2025:H1` -- so a --context filter naming the real key matched nothing and the run
+    exited with an empty result rather than a wrong one.
+    """
+    from scripts.expressed_genes import _context_key
+
+    assert _context_key("vcc2025", "H1") == "vcc2025:H1"
+    assert _context_key("vcc2025", "vcc2025:H1") == "vcc2025:H1"
+    assert _context_key("replogle_pair", "K562_essential") == "replogle_pair:K562_essential"

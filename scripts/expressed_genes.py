@@ -38,6 +38,17 @@ from geneflow.utils.logging import configure_logging, get_logger
 logger = get_logger("expressed_genes")
 
 
+def _context_key(dataset: str, line: str) -> str:
+    """``dataset:line``, without doubling a prefix the line already carries.
+
+    `load_populations` namespaces a context as ``dataset:line`` for a multi-line dataset, but a
+    single-line config can arrive with the line ALREADY namespaced. Prefixing unconditionally then
+    produced ``vcc2025:vcc2025:H1``, and a --context filter naming the real key matched nothing --
+    which is how a job died 101 seconds in after reading all three h5ads correctly.
+    """
+    return line if line.startswith(f"{dataset}:") else f"{dataset}:{line}"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True)
@@ -65,7 +76,7 @@ def main() -> int:
     counts: dict[str, int] = {}
     for name, data in populations.items():
         for line, control in data.control.items():
-            context = f"{name}:{line}"
+            context = _context_key(name, line)
             if args.context and context != args.context:
                 continue
             matrix = np.asarray(control)

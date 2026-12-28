@@ -41,6 +41,19 @@
 set -eu
 export PYTHONUNBUFFERED=1
 
+# REFUSE A GPU QUEUE. Every arm in this script is CPU work -- closed-form ridge, numpy random walks,
+# a small torch model over a sparse graph -- and none of it opens a CUDA context. A job of this
+# project sitting on a GPU node without using the GPU drew a support ticket from DTU on 28 Dec
+# (#43595), so the queue is checked here rather than trusted to the #BSUB line above: a resubmission
+# with `bsub -q gpuv100 <` would otherwise silently occupy an accelerator it never touches.
+case "${LSB_QUEUE:-}" in
+  gpu*|*a100*|*v100*|*h100*|*a10*|*a40*|*l40*)
+    echo "$LSB_QUEUE is a GPU queue and nothing in this job uses a GPU. Submit it to a CPU queue"
+    echo "(milan, hpc) instead of holding an accelerator idle."
+    exit 1
+    ;;
+esac
+
 # RUN FROM A SNAPSHOT, NOT FROM THE SHARED SYNC DIRECTORY.
 # sync.sh mirrors whatever is checked out on the Mac into /work3/.../code with --delete, and every
 # thread resyncs before submitting. This job spent 23 minutes pending while another thread synced

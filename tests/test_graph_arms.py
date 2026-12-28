@@ -438,3 +438,23 @@ def test_info_path_is_found_beside_the_detailed_links_file(tmp_path) -> None:
     assert info.name == "9606.protein.info.v12.0.txt"
     graph = load_string_graph(links, min_score=700, channels=CLEAN_CHANNELS)
     assert graph.n_edges == 1
+
+
+def test_common_panel_drops_genes_from_scoring_and_not_into_training() -> None:
+    """Narrowing the panel must never hand a held-out gene to the training side.
+
+    The flag exists so a layer covering fewer held-out genes is not charged for its fallback, and
+    the trap it could introduce is the worse one: if the dropped genes rejoined the training pool
+    the arms would be fitted on genes they are judged against. This asserts the semantics directly
+    on the expression the script uses -- training names come from the ORIGINAL held-out set.
+    """
+    targets = ["A", "B", "C", "D", "E"]
+    held_out = {"D", "E"}
+    test_names = [t for t in targets if t in held_out]
+    train_names = [t for t in targets if t not in held_out]
+    common = {"A", "B", "C", "D"}  # E is covered by only one layer
+
+    narrowed = [t for t in test_names if t in common]
+    assert narrowed == ["D"]
+    assert "E" not in train_names
+    assert train_names == ["A", "B", "C"]

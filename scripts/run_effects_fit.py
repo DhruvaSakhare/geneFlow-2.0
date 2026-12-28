@@ -190,6 +190,17 @@ def main() -> int:
         "reporting a network's spread is the worse error. The closed-form arms are unaffected: "
         "their fit is deterministic and the seed reaches only the cell resampling.",
     )
+    parser.add_argument(
+        "--common-panel-across-layers",
+        action="store_true",
+        help="score every layer on the genes EVERY layer covers, instead of each on its own "
+        "coverage. Without it a layer covering fewer of the held-out genes is scored partly on "
+        "its fallback, so its deficit mixes 'this layer is worse' with 'this layer covers less' "
+        "-- which is exactly what a combined-against-clean-channel comparison runs into, since "
+        "restricting STRING to experimental+database drops nodes as well as edges. Genes outside "
+        "the common panel are dropped from SCORING only; they stay out of training, so narrowing "
+        "the panel can never move a held-out gene into the training set.",
+    )
     parser.add_argument("--folds", type=int, default=1)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", default=None)
@@ -532,6 +543,25 @@ def main() -> int:
                     scores[penalty] = float(np.mean(values))
             chosen[arm] = max(scores, key=scores.get) if scores else float(grid[0])
         return chosen
+
+    if args.common_panel_across_layers and len(layers) > 1:
+        common = set.intersection(*(set(f) for f in layers.values()))
+        narrowed = [t for t in test_names if t in common]
+        if not narrowed:
+            raise SystemExit(
+                f"no held-out gene is covered by all {len(layers)} layers, so there is no panel "
+                "on which they can be compared. Drop a layer rather than scoring them on "
+                "different genes."
+            )
+        logger.info(
+            "common panel: %d of %d held-out genes covered by every layer (%s). The %d dropped "
+            "stay out of training too.",
+            len(narrowed),
+            len(test_names),
+            ", ".join(f"{n} {sum(1 for t in test_names if t in f)}" for n, f in layers.items()),
+            len(test_names) - len(narrowed),
+        )
+        test_names = narrowed
 
     results: dict[str, dict] = {}
     for name, features in layers.items():

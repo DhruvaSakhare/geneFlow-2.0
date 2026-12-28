@@ -91,7 +91,8 @@ $P scripts/run_effects_fit.py "$EFFECTS" \
 
 echo "===== the ceiling on the narrowed panel ====="
 $P scripts/run_effects_fit.py "$EFFECTS" \
-  --target-genes "$PANEL" --layers string_clean=$CLEAN --split-half \
+  --target-genes "$PANEL" --layers string=$V/derived/string64.npz string_clean=$CLEAN \
+  --common-panel-across-layers --split-half \
   --out "$OUT/split_half.json" || echo "no halves; margins unanchored"
 
 echo "===== done ====="

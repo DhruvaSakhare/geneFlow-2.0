@@ -458,3 +458,53 @@ def test_common_panel_drops_genes_from_scoring_and_not_into_training() -> None:
     assert narrowed == ["D"]
     assert "E" not in train_names
     assert train_names == ["A", "B", "C"]
+
+
+def test_layer_independent_arms_are_labelled() -> None:
+    """graph_neighbour reads the graph, not the layer, so scored against two layers it prints the
+    same fit twice. Unlabelled, that figure on a combined-channel layer's row reads as a
+    combined-channel result, which it is not — it happened on the first coverage run.
+    """
+    from scripts.run_effects_fit import LAYER_INDEPENDENT_ARMS
+
+    assert "graph_neighbour" in LAYER_INDEPENDENT_ARMS
+    # graph_net DOES read the layer: in embedding mode the frozen vector seeds every node.
+    assert "graph_net" not in LAYER_INDEPENDENT_ARMS
+    assert "bilinear" not in LAYER_INDEPENDENT_ARMS
+
+
+def test_split_half_alone_reads_no_layer_file(tmp_path) -> None:
+    """A bare --split-half measures the data against itself and must not open a layer file.
+
+    Hoisting the layer load so that --common-panel-across-layers could narrow the ceiling broke
+    this: a split-half run with an unreadable layer path started failing on the layer instead of
+    reporting the ceiling. The guard is what keeps both behaviours.
+    """
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    effects = tmp_path / "e.npz"
+    rng = np.random.default_rng(0)
+    base = rng.normal(size=(4, N_FEATURES))
+    np.savez(
+        effects,
+        effects=base.astype(np.float32),
+        targets=np.array(["A", "B", "C", "D"]),
+        genes=np.array([f"f{i}" for i in range(N_FEATURES)]),
+        effects_half0=(base + 0.1 * rng.normal(size=base.shape)).astype(np.float32),
+        effects_half1=(base + 0.1 * rng.normal(size=base.shape)).astype(np.float32),
+    )
+    held = tmp_path / "held.json"
+    held.write_text('{"genes": ["C", "D"]}')
+    unreadable = tmp_path / "not-a-layer.npz"
+    unreadable.write_bytes(b"")
+
+    root = Path(__file__).resolve().parent.parent
+    done = subprocess.run(
+        [sys.executable, str(root / "scripts" / "run_effects_fit.py"), str(effects),
+         "--target-genes", str(held), "--layers", f"x={unreadable}", "--split-half"],
+        capture_output=True, text=True, check=False, cwd=root,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "split-half ceiling" in done.stdout

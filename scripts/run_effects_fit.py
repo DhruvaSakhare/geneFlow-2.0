@@ -32,6 +32,12 @@ if str(Path(__file__).resolve().parent.parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from geneflow.conditioning.graph import CLEAN_CHANNELS
+
+#: Arms whose prediction does not read the layer embedding at all -- graph_neighbour reads the
+#: GRAPH. Scored against several layers they print the same fit once per layer, and a reader
+#: seeing that figure on the `string` row would take it for a combined-channel result. Labelled
+#: rather than suppressed, because the row still belongs in each layer's table as the comparison.
+LAYER_INDEPENDENT_ARMS = frozenset({"graph_neighbour"})
 from geneflow.data.gene_lists import read_gene_list
 from geneflow.models.predictor import ExperimentKey, PopulationData
 from geneflow.utils.logging import configure_logging, get_logger
@@ -254,6 +260,77 @@ def main() -> int:
         if halves is not None:
             halves = [half[keep] for half in halves]
 
+    graph = None
+    graph_kinds = (
+        [k for k in args.kinds if k.startswith("graph_")]
+        if not args.split_half or args.common_panel_across_layers
+        else []
+    )
+    if graph_kinds:
+        if not args.string_links:
+            raise SystemExit(
+                f"{graph_kinds} need --string-links; the graph is an external asset and building "
+                "one from the embedding would be the thing these arms exist to test against"
+            )
+        from geneflow.conditioning.graph import load_string_graph
+
+        channels = (
+            None
+            if list(args.string_channels) == ["combined"]
+            else tuple(args.string_channels)
+        )
+        # Loaded once for the whole run. Reparsing STRING costs minutes, and with five folds and
+        # an inner selection it would be parsed dozens of times.
+        graph = load_string_graph(
+            args.string_links,
+            min_score=args.string_min_score,
+            info_path=args.string_info,
+            channels=channels,
+        )
+        logger.info(
+            "graph: %d nodes, %d edges, channels %s at or above %d",
+            graph.n_genes,
+            graph.n_edges,
+            "combined" if channels is None else "+".join(channels),
+            args.string_min_score,
+        )
+
+    layers: dict[str, dict[str, np.ndarray]] = {}
+    # --split-half measures the data against itself and reads no features, so it needs no layer
+    # file -- unless the panel is being narrowed to what the layers cover, where the ceiling has
+    # to be computed on the same genes the arms are scored on.
+    needed = not args.split_half or args.common_panel_across_layers
+    for item in args.layers if needed else []:
+        if "=" not in item:
+            raise SystemExit(f"--layers takes NAME=PATH, got {item!r}")
+        name, _, path = item.partition("=")
+        # The same keys the grid reads: emb, genes, and the have mask. The mask is not optional --
+        # a row where have is False carries a placeholder, and including it would hand the arms a
+        # vector of zeros as though the gene had a measured feature. I guessed "features" and
+        # "embeddings" first and the run died on the KeyError, which was the cheap outcome.
+        with np.load(path, allow_pickle=False) as stored:
+            missing = [k for k in ("emb", "genes", "have") if k not in stored.files]
+            if missing:
+                raise SystemExit(
+                    f"{path} is missing {missing}; it holds {stored.files}. A layer file carries "
+                    "emb, genes and have."
+                )
+            vectors = stored["emb"]
+            layers[name] = {
+                str(gene): vectors[row]
+                for row, (gene, ok) in enumerate(
+                    zip(stored["genes"], stored["have"], strict=True)
+                )
+                if ok
+            }
+        logger.info(
+            "layer %s: %d genes with features of %d rows, %d dims",
+            name,
+            len(layers[name]),
+            len(vectors),
+            vectors.shape[1],
+        )
+
     # read_gene_list, not json.loads: the held-out file is an object with the list under
     # "perturbations", and reading its KEYS as gene names is a run over the wrong genes. That is
     # the mistake this reader exists to prevent, and I made it anyway -- the run only failed
@@ -276,6 +353,25 @@ def main() -> int:
         )
     logger.info("%d held out, %d for training", len(test_names), len(train_names))
 
+    if args.common_panel_across_layers and len(layers) > 1:
+        common = set.intersection(*(set(f) for f in layers.values()))
+        narrowed = [t for t in test_names if t in common]
+        if not narrowed:
+            raise SystemExit(
+                f"no held-out gene is covered by all {len(layers)} layers, so there is no panel "
+                "on which they can be compared. Drop a layer rather than scoring them on "
+                "different genes."
+            )
+        logger.info(
+            "common panel: %d of %d held-out genes covered by every layer (%s). The %d dropped "
+            "stay out of training too.",
+            len(narrowed),
+            len(test_names),
+            ", ".join(f"{n} {sum(1 for t in test_names if t in f)}" for n, f in layers.items()),
+            len(test_names) - len(narrowed),
+        )
+        test_names = narrowed
+
     if args.split_half:
         if halves is None:
             raise SystemExit(
@@ -283,7 +379,12 @@ def main() -> int:
                 "effect here would compare it with itself and report a ceiling of 1."
             )
         first, second = halves
-        rows = [i for i, t in enumerate(targets) if t in held_out]
+        # test_names, not held_out: --common-panel-across-layers narrows the scored set, and a
+        # ceiling computed over the WIDER held-out list would not be the ceiling of the table it
+        # is quoted beside. The previous run printed a 58-gene ceiling under a banner saying
+        # "narrowed panel" for exactly this reason.
+        scored = set(test_names)
+        rows = [i for i, t in enumerate(targets) if t in scored]
         usable = [
             i
             for i in rows
@@ -346,69 +447,6 @@ def main() -> int:
             float(np.mean(baseline)),
             len(baseline),
         )
-    graph = None
-    graph_kinds = [k for k in args.kinds if k.startswith("graph_")]
-    if graph_kinds:
-        if not args.string_links:
-            raise SystemExit(
-                f"{graph_kinds} need --string-links; the graph is an external asset and building "
-                "one from the embedding would be the thing these arms exist to test against"
-            )
-        from geneflow.conditioning.graph import load_string_graph
-
-        channels = (
-            None
-            if list(args.string_channels) == ["combined"]
-            else tuple(args.string_channels)
-        )
-        # Loaded once for the whole run. Reparsing STRING costs minutes, and with five folds and
-        # an inner selection it would be parsed dozens of times.
-        graph = load_string_graph(
-            args.string_links,
-            min_score=args.string_min_score,
-            info_path=args.string_info,
-            channels=channels,
-        )
-        logger.info(
-            "graph: %d nodes, %d edges, channels %s at or above %d",
-            graph.n_genes,
-            graph.n_edges,
-            "combined" if channels is None else "+".join(channels),
-            args.string_min_score,
-        )
-
-    layers: dict[str, dict[str, np.ndarray]] = {}
-    for item in args.layers:
-        if "=" not in item:
-            raise SystemExit(f"--layers takes NAME=PATH, got {item!r}")
-        name, _, path = item.partition("=")
-        # The same keys the grid reads: emb, genes, and the have mask. The mask is not optional --
-        # a row where have is False carries a placeholder, and including it would hand the arms a
-        # vector of zeros as though the gene had a measured feature. I guessed "features" and
-        # "embeddings" first and the run died on the KeyError, which was the cheap outcome.
-        with np.load(path, allow_pickle=False) as stored:
-            missing = [k for k in ("emb", "genes", "have") if k not in stored.files]
-            if missing:
-                raise SystemExit(
-                    f"{path} is missing {missing}; it holds {stored.files}. A layer file carries "
-                    "emb, genes and have."
-                )
-            vectors = stored["emb"]
-            layers[name] = {
-                str(gene): vectors[row]
-                for row, (gene, ok) in enumerate(
-                    zip(stored["genes"], stored["have"], strict=True)
-                )
-                if ok
-            }
-        logger.info(
-            "layer %s: %d genes with features of %d rows, %d dims",
-            name,
-            len(layers[name]),
-            len(vectors),
-            vectors.shape[1],
-        )
-
     def _folds(names: list[str]) -> list[list[str]]:
         """Training subsets, leaving out one fold of PERTURBATIONS each time.
 
@@ -544,25 +582,6 @@ def main() -> int:
             chosen[arm] = max(scores, key=scores.get) if scores else float(grid[0])
         return chosen
 
-    if args.common_panel_across_layers and len(layers) > 1:
-        common = set.intersection(*(set(f) for f in layers.values()))
-        narrowed = [t for t in test_names if t in common]
-        if not narrowed:
-            raise SystemExit(
-                f"no held-out gene is covered by all {len(layers)} layers, so there is no panel "
-                "on which they can be compared. Drop a layer rather than scoring them on "
-                "different genes."
-            )
-        logger.info(
-            "common panel: %d of %d held-out genes covered by every layer (%s). The %d dropped "
-            "stay out of training too.",
-            len(narrowed),
-            len(test_names),
-            ", ".join(f"{n} {sum(1 for t in test_names if t in f)}" for n, f in layers.items()),
-            len(test_names) - len(narrowed),
-        )
-        test_names = narrowed
-
     results: dict[str, dict] = {}
     for name, features in layers.items():
         covered = sum(1 for t in test_names if t in features)
@@ -605,9 +624,14 @@ def main() -> int:
                 if chosen
                 else ""
             )
+            note = (
+                "  [reads the graph, not this embedding -- same fit under every layer]"
+                if arm in LAYER_INDEPENDENT_ARMS
+                else ""
+            )
             print(
                 f"{name:>20} | {arm}: delta_pearson={np.mean(values):.4f} "
-                f"+/- {spread:.4f} over {len(values)} folds{where}"
+                f"+/- {spread:.4f} over {len(values)} folds{where}{note}"
             )
         results[name] = {
             arm: {
@@ -616,6 +640,7 @@ def main() -> int:
                 "n_folds": len(v),
                 "penalty_mean": float(np.mean(picked[arm])) if picked.get(arm) else None,
                 "penalty_per_fold": [float(x) for x in picked.get(arm, [])],
+                "layer_independent": arm in LAYER_INDEPENDENT_ARMS,
             }
             for arm, v in per_fold.items()
         }

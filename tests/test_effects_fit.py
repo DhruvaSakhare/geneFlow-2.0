@@ -223,3 +223,63 @@ def test_a_layer_without_the_have_mask_is_refused(tmp_path: Path) -> None:
     )
     assert result.returncode != 0
     assert "have" in result.stdout + result.stderr
+
+
+def test_the_baseline_changes_the_profiles_but_not_the_effects() -> None:
+    """Both modes must hand the arms the same effect; only what a profile metric sees differs.
+
+    If restoring the baseline changed the effects, the two runs would not be comparable and the
+    difference between their scores would not isolate the baseline's contribution.
+    """
+    rng = np.random.default_rng(7)
+    effects = rng.normal(size=(4, 6)).astype(np.float32)
+    baseline = rng.normal(5.0, 1.0, size=6).astype(np.float32)
+    targets = [f"T{i}" for i in range(4)]
+    genes = [f"G{j}" for j in range(6)]
+
+    plain = _population(effects, targets, genes)
+    shifted = _population(effects, targets, genes, baseline)
+
+    for i, target in enumerate(targets):
+        key = ExperimentKey(cell_line=LINE, target_gene=target)
+        np.testing.assert_allclose(plain.mean_effect(key), effects[i], rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(shifted.mean_effect(key), effects[i], rtol=1e-5, atol=1e-5)
+
+    # The profiles themselves differ by exactly the baseline, which is what a profile metric sees.
+    first = ExperimentKey(cell_line=LINE, target_gene="T0")
+    np.testing.assert_allclose(
+        shifted.perturbed[first][0] - plain.perturbed[first][0], baseline, rtol=1e-5, atol=1e-5
+    )
+    np.testing.assert_allclose(shifted.control[LINE][0], baseline, rtol=1e-6, atol=1e-6)
+
+
+def test_restoring_a_baseline_that_was_never_stored_is_refused(tmp_path: Path) -> None:
+    """Approximating it from the effects would invent the very thing being measured."""
+    effects_path = tmp_path / "e.npz"
+    np.savez_compressed(
+        effects_path,
+        effects=np.zeros((3, 2), np.float32),
+        targets=np.asarray(["T0", "T1", "T2"]),
+        genes=np.asarray(["G0", "G1"]),
+        n_cells=np.full(3, 100),
+    )
+    layer = tmp_path / "l.npz"
+    np.savez_compressed(
+        layer,
+        genes=np.asarray(["T0", "T1", "T2"]),
+        emb=np.zeros((3, 3), np.float32),
+        have=np.ones(3, dtype=bool),
+    )
+    held = tmp_path / "h.json"
+    held.write_text(json.dumps(["T2"]))
+
+    result = subprocess.run(
+        [
+            sys.executable, "scripts/run_effects_fit.py", str(effects_path),
+            "--target-genes", str(held), "--layers", f"l={layer}",
+            "--kinds", "mean_effect", "--with-baseline",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode != 0
+    assert "stores no control_mean" in result.stdout + result.stderr

@@ -261,9 +261,16 @@ def main() -> int:
         ).all(axis=1)
         print(f"both halves measurable for {int(usable_both.sum())} of {len(names)} targets")
 
+    # The control profile itself, averaged over the batches that carry controls. Without it a
+    # consumer can only reconstruct effects, and the metric then sees no baseline expression --
+    # which is a DIFFERENT quantity from the one the cell-based pipeline scores, not the same
+    # quantity measured better. Storing it lets the two be compared on purpose.
+    control_profile = np.mean(list(control_by_batch.values()), axis=0).astype(np.float32)
+
     np.savez_compressed(
         args.out,
         **extra,
+        control_mean=control_profile,
         effects=np.stack([effects[t] for t in names]),
         targets=np.asarray(names),
         genes=np.asarray([gene for gene, _ in columns]),

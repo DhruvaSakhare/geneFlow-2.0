@@ -41,15 +41,30 @@ LINE = "prebuilt:effects"
 
 
 def _population(
-    effects: np.ndarray, targets: list[str], genes: list[str]
+    effects: np.ndarray,
+    targets: list[str],
+    genes: list[str],
+    baseline: np.ndarray | None = None,
 ) -> PopulationData:
-    """One row per perturbation and one zero control row, so mean_effect returns the effect."""
+    """One row per perturbation and one control row, so mean_effect returns the effect.
+
+    With ``baseline`` None the control row is zeros, so each perturbed row IS its effect. With a
+    baseline the control row is that profile and each perturbed row is baseline + effect. The
+    effect, and so every arm's fit, is identical in both cases -- what differs is what a metric
+    computed on whole profiles sees, since the baseline is shared by every perturbation.
+    """
+    control = (
+        np.zeros((1, effects.shape[1]), dtype=np.float32)
+        if baseline is None
+        else baseline.astype(np.float32)[None, :]
+    )
+    shift = 0.0 if baseline is None else baseline.astype(np.float32)
     return PopulationData(
-        control={LINE: np.zeros((1, effects.shape[1]), dtype=np.float32)},
+        control={LINE: control},
         perturbed={
-            ExperimentKey(cell_line=LINE, target_gene=target): effects[i][None, :].astype(
-                np.float32
-            )
+            ExperimentKey(cell_line=LINE, target_gene=target): (
+                effects[i].astype(np.float32) + shift
+            )[None, :]
             for i, target in enumerate(targets)
         },
         feature_names=list(genes),
@@ -78,6 +93,14 @@ def main() -> int:
         "cells predicts the other half, under the same metric the arms are scored by. Needs an "
         "effects file built with --halves.",
     )
+    parser.add_argument(
+        "--with-baseline",
+        action="store_true",
+        help="put the stored control profile in the control row and add it to every perturbed "
+        "row, instead of using a zero control. The effects are identical either way; what changes "
+        "is what the metric sees, because a metric computed on whole expression profiles is partly "
+        "measuring the baseline every perturbation shares. Run both to find out how much.",
+    )
     parser.add_argument("--folds", type=int, default=1)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", default=None)
@@ -94,6 +117,9 @@ def main() -> int:
         n_batches = stored["n_batches"] if "n_batches" in stored.files else None
         # Loaded here, with everything else, so that --min-cells reindexes the halves along with
         # the effects. Loading them later would silently pair half-effects with the wrong genes.
+        control_mean = (
+            stored["control_mean"] if "control_mean" in stored.files else None
+        )
         halves = (
             [stored["effects_half0"], stored["effects_half1"]]
             if "effects_half0" in stored.files
@@ -199,8 +225,23 @@ def main() -> int:
         return 0
 
     index = {t: i for i, t in enumerate(targets)}
-    train = _population(effects[[index[t] for t in train_names]], train_names, genes)
-    test = _population(effects[[index[t] for t in test_names]], test_names, genes)
+    baseline = None
+    if args.with_baseline:
+        if control_mean is None:
+            raise SystemExit(
+                f"{args.effects} stores no control_mean; rebuild it so the baseline can be put "
+                "back, rather than approximating it from the effects."
+            )
+        baseline = control_mean
+        logger.info(
+            "baseline restored: control profile with mean %.3f over %d genes",
+            float(np.mean(baseline)),
+            len(baseline),
+        )
+    train = _population(
+        effects[[index[t] for t in train_names]], train_names, genes, baseline
+    )
+    test = _population(effects[[index[t] for t in test_names]], test_names, genes, baseline)
 
     layers: dict[str, dict[str, np.ndarray]] = {}
     for item in args.layers:
@@ -270,6 +311,7 @@ def main() -> int:
                 {
                     "effects": str(args.effects),
                     "min_cells": args.min_cells,
+                    "with_baseline": args.with_baseline,
                     "n_held_out": len(test_names),
                     "median_cells": int(np.median(n_cells)) if n_cells is not None else None,
                     "results": results,

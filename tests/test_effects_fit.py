@@ -323,3 +323,40 @@ def test_folds_report_a_spread_and_leave_out_different_perturbations(tmp_path: P
     written = json.loads(out.read_text())
     for arm in ("mean_effect", "linear"):
         assert "fold_sd" in written["results"]["l"][arm], f"{arm} reported no spread"
+
+
+def test_max_train_caps_training_and_samples_rather_than_truncating(tmp_path: Path) -> None:
+    """Taking the first N would share name prefixes, and what the layers encode about them."""
+    rng = np.random.default_rng(17)
+    targets = [f"T{i:03d}" for i in range(60)]
+    effects_path = tmp_path / "e.npz"
+    np.savez_compressed(
+        effects_path,
+        effects=rng.normal(size=(60, 6)).astype(np.float32),
+        targets=np.asarray(targets),
+        genes=np.asarray([f"G{j}" for j in range(6)]),
+        n_cells=np.full(60, 218),
+    )
+    layer = tmp_path / "l.npz"
+    np.savez_compressed(
+        layer,
+        genes=np.asarray(targets),
+        emb=rng.normal(size=(60, 4)).astype(np.float32),
+        have=np.ones(60, dtype=bool),
+    )
+    held = tmp_path / "h.json"
+    held.write_text(json.dumps(targets[:10]))
+
+    result = subprocess.run(
+        [
+            sys.executable, "scripts/run_effects_fit.py", str(effects_path),
+            "--target-genes", str(held), "--layers", f"l={layer}",
+            "--kinds", "mean_effect", "--max-train", "15",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr[-2000:]
+    combined = result.stdout + result.stderr
+    assert "training set capped to 15 perturbations" in combined
+    # The held-out side is untouched by the cap, so the comparison stays on the same genes.
+    assert "10 held out" in combined

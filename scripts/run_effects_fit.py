@@ -101,6 +101,15 @@ def main() -> int:
         "is what the metric sees, because a metric computed on whole expression profiles is partly "
         "measuring the baseline every perturbation shares. Run both to find out how much.",
     )
+    parser.add_argument(
+        "--max-train",
+        type=int,
+        default=0,
+        help="cap the number of TRAINING perturbations, held-out set untouched. This tests the "
+        "prediction that the layers and the mean response are substitutes: with thousands of "
+        "perturbations the mean carries what a layer would say, so a layer should start to win "
+        "only once training is scarce, as it is for H1 with 240 rows.",
+    )
     parser.add_argument("--folds", type=int, default=1)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", default=None)
@@ -223,6 +232,14 @@ def main() -> int:
                 )
             )
         return 0
+
+    if args.max_train and len(train_names) > args.max_train:
+        # Drawn at random rather than taken from the front: the targets are in alphabetical order,
+        # so the first N would share gene-name prefixes and with them whatever the layers encode
+        # about related families.
+        chosen = np.random.default_rng(args.seed).permutation(len(train_names))[: args.max_train]
+        train_names = [train_names[i] for i in sorted(chosen)]
+        logger.info("training set capped to %d perturbations", len(train_names))
 
     index = {t: i for i, t in enumerate(targets)}
     baseline = None

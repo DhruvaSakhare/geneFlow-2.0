@@ -78,14 +78,35 @@ training rows, is a different regime: the floor collapses to 0.080 and linear-ov
 0.135, a 69% relative gain. Linear beats bilinear there, which fits — with 240 rows an interaction
 term has nothing to fit.
 
-**Reading:** the mean response and the information layers are **substitutes, not complements**. With
-thousands of perturbations the mean already carries what a layer would say. This is testable rather
-than a story: subsample KOLF2.1J's training perturbations to a few hundred and the layers should
-start to win. That has not been run.
+**The reading I gave this result is REFUTED.** I proposed that the mean response and the layers are
+substitutes, so that layers should win once training is scarce. That is a prediction, and it was run
+on KOLF2.1J at the full control pool, five folds a rung, everything else held fixed:
+
+| training rows | floor | linear | bilinear | bilinear − floor |
+| --- | --- | --- | --- | --- |
+| 150 | 0.0137 ± 0.0009 | 0.0012 | 0.0115 | **−0.0022** |
+| 300 | 0.0149 ± 0.0009 | 0.0018 | 0.0106 | **−0.0043** |
+| 600 | 0.0212 ± 0.0003 | 0.0041 | 0.0134 | **−0.0078** |
+| 1,200 | 0.0270 ± 0.0007 | 0.0070 | 0.0190 | **−0.0080** |
+| 2,500 | 0.0314 ± 0.0009 | 0.0110 | 0.0265 | **−0.0049** |
+| 11,385 | 0.0384 ± 0.0005 | 0.0223 | 0.0384 | **0.0000** |
+
+The layers do not start winning as rows fall; they fall *further behind* the floor, and the gap closes
+only at full data where they tie. Every margin is many times its own fold spread, so this is not noise.
+The substitutes story predicted the opposite sign and is dead.
+
+**What this leaves of the H1 result.** It stands as an observation and not as an explanation. H1's gain
+is confounded with everything else that differs about H1 — its own dataset, 48 batches, a 10,000-cell
+control cap, a different gene set, and 50-control effects. Scarcity alone does not produce it, because
+scarcity on KOLF2.1J produces the opposite. Why H1 behaves differently is now open.
 
 STRING beats DepMap in all four lines, by the most where anything moves at all (0.135 against 0.104).
 
 ## 4. Retractions and corrections
+
+0. **The substitutes reading of section 3 is retracted**, refuted by the ladder in that section on the
+   same cell line with error bars. I posted it as the night's real result about four hours before
+   refuting it.
 
 1. **The residual arm is bit-identical to plain bilinear on a single training line.** The wrapper
    subtracts a *per-line* mean, which with one line is the global mean that the inner arm's intercept
@@ -110,8 +131,12 @@ STRING beats DepMap in all four lines, by the most where anything moves at all (
   tuning on held-out data.
 - **The four-line table has not been rebuilt at full controls.** Only KOLF2.1J has a streaming
   effects file; the other three lines need one each.
-- **The scarcity prediction from section 3 is untested.** Subsampling KOLF2.1J's training set is the
-  experiment.
+- **Why H1 gains where KOLF2.1J does not** is open, and the obvious explanation is now excluded.
+- **The other three lines need a different reader.** The X-Atlas files store X densely with a `symbol`
+  var key; H1 is CSR across three files; none carries a total-counts column. The streaming builder
+  handles CSC with `_index` and a counts column, so the four-line table cannot be restated at the full
+  control pool without that work. The 50-control version stays, labelled superseded, because the gap
+  between the two IS the control-noise finding.
 - **The flow model has not run.** It was last in the order and the night went on the closed-form
   arms and on the control artefact.
 

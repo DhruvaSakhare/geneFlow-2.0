@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from geneflow.models.predictor import ExperimentKey
 from scripts.run_effects_fit import LINE, _population
@@ -501,3 +502,62 @@ def test_coverage_is_recorded_beside_every_layer(tmp_path: Path) -> None:
         "layer_genes": 40,
         "dims": 6,
     }
+
+
+def test_the_inner_selection_can_be_capped_without_moving_the_reported_score(
+    tmp_path: Path,
+) -> None:
+    """The cap is what makes the penalty tunable on a line with thousands of perturbations.
+
+    It must touch SELECTION only. The score reported for a fold is computed on the whole fold
+    either way, so capping may change WHICH penalty is picked but must not change what a given
+    penalty scores. Run the same grid capped and uncapped and assert that wherever the two runs
+    picked the same penalty they also report the same number.
+    """
+    effects_path, layer_path, held = _tiny_run(tmp_path, n=60)
+
+    def run(cap: int | None) -> dict:
+        out = tmp_path / f"o{cap}.json"
+        cmd = [
+            sys.executable, "scripts/run_effects_fit.py", str(effects_path),
+            "--target-genes", str(held), "--layers", f"l={layer_path}",
+            "--kinds", "linear", "--ridge-grid", "0.1", "10", "--inner-folds", "2",
+            "--folds", "2", "--out", str(out),
+        ]
+        if cap is not None:
+            cmd += ["--inner-max-score", str(cap)]
+        done = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        assert done.returncode == 0, done.stderr[-2500:]
+        return json.loads(out.read_text())["results"]["l"]["linear"]
+
+    uncapped = run(None)
+    capped = run(5)
+    for fold, (pu, pc) in enumerate(
+        zip(uncapped["penalty_per_fold"], capped["penalty_per_fold"], strict=True)
+    ):
+        if pu == pc:
+            assert uncapped["per_fold"][fold] == pytest.approx(
+                capped["per_fold"][fold], abs=1e-9
+            ), f"fold {fold} moved although both runs chose penalty {pu}"
+
+
+def test_a_cap_larger_than_the_inner_fold_changes_nothing(tmp_path: Path) -> None:
+    """A cap above the number of perturbations available must be a no-op, not a resample."""
+    effects_path, layer_path, held = _tiny_run(tmp_path, n=60)
+
+    def run(args: list[str]) -> dict:
+        out = tmp_path / f"o{'_'.join(args) or 'plain'}.json"
+        done = subprocess.run(
+            [
+                sys.executable, "scripts/run_effects_fit.py", str(effects_path),
+                "--target-genes", str(held), "--layers", f"l={layer_path}",
+                "--kinds", "linear", "--ridge-grid", "0.1", "10", "--inner-folds", "2",
+                "--folds", "2", "--out", str(out),
+            ]
+            + args,
+            capture_output=True, text=True, check=False,
+        )
+        assert done.returncode == 0, done.stderr[-2500:]
+        return json.loads(out.read_text())["results"]["l"]["linear"]
+
+    assert run([]) == run(["--inner-max-score", "100000"])

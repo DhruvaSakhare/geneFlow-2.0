@@ -128,6 +128,18 @@ def main() -> int:
         default=3,
         help="folds of the inner penalty selection, over training perturbations only",
     )
+    parser.add_argument(
+        "--inner-max-score",
+        type=int,
+        default=0,
+        help="cap the perturbations an INNER selection fold scores, 0 for no cap. The selection "
+        "only has to RANK the candidate penalties, which needs far less precision than reporting "
+        "a score, and a scoring pass costs time proportional to the perturbations scored. On a "
+        "line with eleven thousand perturbations an uncapped inner selection costs about 39 hours "
+        "per layer configuration, which is why the penalty went untuned there; capped at a few "
+        "hundred it costs minutes. The cap applies ONLY to selection. Every reported score is "
+        "computed on the full fold.",
+    )
     parser.add_argument("--folds", type=int, default=1)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", default=None)
@@ -374,12 +386,25 @@ def main() -> int:
         grid = args.ridge_grid or [1.0]
         if len(grid) == 1:
             return dict.fromkeys(args.kinds, float(grid[0]))
-        slots = np.random.default_rng(args.seed + 991).permutation(len(pool)) % args.inner_folds
+        rng = np.random.default_rng(args.seed + 991)
+        slots = rng.permutation(len(pool)) % args.inner_folds
+        # One subsample per inner fold, drawn ONCE so that every candidate penalty is ranked on
+        # exactly the same perturbations. Drawing it per penalty would make the comparison noisier
+        # than the differences it is meant to resolve.
+        capped: dict[int, list[str]] = {}
+        for inner in range(args.inner_folds):
+            names = [n for n, s_ in zip(pool, slots, strict=True) if s_ == inner]
+            if args.inner_max_score and len(names) > args.inner_max_score:
+                keep = np.random.default_rng(args.seed + 7919 + inner).choice(
+                    len(names), size=args.inner_max_score, replace=False
+                )
+                names = [names[i] for i in sorted(keep)]
+            capped[inner] = names
         per_penalty: dict[float, dict[str, list[float]]] = {}
         for penalty in grid:
             for inner in range(args.inner_folds):
                 fit_names = [n for n, s_ in zip(pool, slots, strict=True) if s_ != inner]
-                score_names = [n for n, s_ in zip(pool, slots, strict=True) if s_ == inner]
+                score_names = capped[inner]
                 if len(fit_names) < 2 or not score_names:
                     continue
                 for arm, value in _score(fit_names, score_names, features, penalty).items():
@@ -432,6 +457,10 @@ def main() -> int:
                 "delta_pearson": float(np.mean(v)),
                 "fold_sd": float(np.std(v)) if len(v) > 1 else None,
                 "n_folds": len(v),
+                # Kept because a mean and a spread hide a fold that failed on its own: with sixty
+                # held-out genes one bad split can carry a margin, and the only way to see that is
+                # to look at the folds.
+                "per_fold": [float(x) for x in v],
                 "penalty_mean": float(np.mean(picked[arm])) if picked.get(arm) else None,
                 "penalty_per_fold": [float(x) for x in picked.get(arm, [])],
             }

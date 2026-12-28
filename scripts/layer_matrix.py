@@ -86,6 +86,15 @@ def main() -> int:
     parser.add_argument("--inner-folds", type=int, default=3)
     parser.add_argument("--ridge-grid", nargs="+", type=float, default=None)
     parser.add_argument(
+        "--inner-max-score",
+        type=int,
+        default=0,
+        help="cap the perturbations an inner penalty-selection fold scores, 0 for no cap. "
+        "Needed on the lines with thousands of perturbations, where an uncapped selection "
+        "costs tens of hours per configuration. Selection only; reported scores are always "
+        "computed on the whole fold.",
+    )
+    parser.add_argument(
         "--kinds", nargs="+", default=["mean_effect", "linear", "bilinear"]
     )
     parser.add_argument("--min-cells", type=int, default=0)
@@ -260,6 +269,8 @@ def main() -> int:
     ]
     if args.ridge_grid:
         cmd += ["--ridge-grid", *(str(x) for x in args.ridge_grid)]
+    if args.inner_max_score:
+        cmd += ["--inner-max-score", str(args.inner_max_score)]
     if args.min_cells:
         cmd += ["--min-cells", str(args.min_cells)]
     if args.max_train:

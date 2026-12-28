@@ -238,6 +238,15 @@ def build_parser() -> argparse.ArgumentParser:
         "50,000 rows of an 18,080-gene file is 7 GB of transient before anything is kept. The "
         "first two H1 runs were killed at 32 and 64 GB with under 2 GB of data to hold.",
     )
+    parser.add_argument(
+        "--distributional",
+        action="store_true",
+        help="also measure the metrics computed on the SPREAD of each population (per-gene "
+        "variance, gene-gene covariance, bimodality) and their dynamic range. Off by default "
+        "because it keeps every held-out perturbation's CELLS in memory where the mean metrics "
+        "need one vector each, and because it is only worth asking on a line deep enough to "
+        "estimate a covariance: ten cells per gene, so 25 cells a half supports five genes.",
+    )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", default=None)
     return parser
@@ -368,6 +377,7 @@ def main() -> int:
             reference=reference,
             seed=args.seed,
             min_cells=args.min_cells,
+            keep_cells=args.distributional,
         )
         del reference
         gc.collect()
@@ -397,6 +407,27 @@ def main() -> int:
                 f"{row['positive']:>14.4f}{row['negative']:>14.4f}  {row['negative_control']}"
             )
 
+        distributional = {}
+        if args.distributional:
+            distributional = context.distributional_drf()
+            print(
+                "\n  -- DYNAMIC RANGE FRACTION, DISTRIBUTIONAL "
+                "(technical duplicate vs resampled control cells) --"
+            )
+            dwidth = max(len(m) for m in distributional) + 2 if distributional else 2
+            print(
+                f"  {'metric':<{dwidth}}{'DRF mean':>12}{'DRF median':>12}"
+                f"{'positive':>14}{'negative':>14}{'perfect':>12}{'n':>7}"
+            )
+            for metric, row in distributional.items():
+                print(
+                    f"  {metric:<{dwidth}}{row['drf_mean']:>12.4f}{row['drf_median']:>12.4f}"
+                    f"{row['positive']:>14.4f}{row['negative']:>14.4f}"
+                    f"{row['perfect']:>12.4f}{int(row['n']):>7}"
+                )
+            if not distributional:
+                print("  (no perturbation carried a usable distributional estimate)")
+
         controls = context.control_profiles()
         line_results: dict[str, dict] = {
             "n_train": context.n_train,
@@ -405,6 +436,7 @@ def main() -> int:
             "median_cells": float(np.median(depths)),
             "median_significant_genes": float(np.median(significant)),
             "drf": drf,
+            "distributional_drf": distributional,
             "layers": {},
         }
 

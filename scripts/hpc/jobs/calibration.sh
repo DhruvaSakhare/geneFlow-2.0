@@ -49,5 +49,6 @@ exec "$ROOT/venv/bin/python" scripts/run_calibration.py "$CONFIG" \
     --chunk-size "${CHUNK:-10000}" \
     ${PERTS:+--perturbations "$PERTS"} \
     ${HOLD:+--held-out "$HOLD"} \
+    ${DIST:+--distributional} \
     --seed "${SEED:-0}" \
     --out "$OUT"

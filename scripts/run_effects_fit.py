@@ -31,6 +31,7 @@ import numpy as np
 if str(Path(__file__).resolve().parent.parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from geneflow.data.gene_lists import read_gene_list
 from geneflow.models.predictor import ExperimentKey, PopulationData
 from geneflow.utils.logging import configure_logging, get_logger
 
@@ -127,7 +128,13 @@ def main() -> int:
         if halves is not None:
             halves = [half[keep] for half in halves]
 
-    held_out = set(json.loads(Path(args.target_genes).read_text()))
+    # read_gene_list, not json.loads: the held-out file is an object with the list under
+    # "perturbations", and reading its KEYS as gene names is a run over the wrong genes. That is
+    # the mistake this reader exists to prevent, and I made it anyway -- the run only failed
+    # loudly because none of the four keys happened to be a real target.
+    held_out = set(read_gene_list(args.target_genes) or [])
+    if not held_out:
+        raise SystemExit(f"{args.target_genes} holds no gene list")
     test_names = [t for t in targets if t in held_out]
     train_names = [t for t in targets if t not in held_out]
     if not test_names:

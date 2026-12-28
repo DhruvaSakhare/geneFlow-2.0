@@ -31,12 +31,11 @@ minus that batch's control mean, averaged over the batches that carry both.
 from __future__ import annotations
 
 import argparse
-import json
-from pathlib import Path
 
 import h5py
 import numpy as np
 
+from geneflow.data.gene_lists import read_gene_list
 from geneflow.utils.logging import configure_logging, get_logger
 
 logger = get_logger("build_effects")
@@ -78,10 +77,9 @@ def main() -> int:
     args = parser.parse_args()
     configure_logging()
 
-    panel = json.loads(Path(args.panel).read_text())
-    if isinstance(panel, dict):
-        panel = list(panel.get("genes", panel))
-    panel = [str(g) for g in panel]
+    panel = [str(g) for g in read_gene_list(args.panel) or []]
+    if not panel:
+        raise SystemExit(f"{args.panel} holds no gene list")
 
     with h5py.File(args.h5ad, "r") as handle:
         var = _categorical(handle["var"], "_index")

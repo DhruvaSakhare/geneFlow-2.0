@@ -43,6 +43,32 @@ from geneflow.utils.logging import configure_logging, get_logger
 logger = get_logger("build_effects")
 
 
+def _decode(values) -> np.ndarray:
+    return np.asarray([v.decode() if isinstance(v, bytes) else str(v) for v in values])
+
+
+def _legacy_categories(group: h5py.Group, name: str) -> np.ndarray | None:
+    """The category names for an old-style obs column, whose codes sit in the column itself.
+
+    anndata before 0.8 wrote one `obs/__categories/<column>` list beside integer codes rather than
+    a group per column. Read as written, such a column gives '2393' where 'non-targeting' belongs,
+    which is not an error anywhere downstream -- it is simply a target name nothing matches, so a
+    control label stops matching and every effect is differenced against the wrong cells. The
+    reference in the column's own attrs is authoritative; the group is the fallback.
+    """
+    node = group[name]
+    reference = node.attrs.get("categories") if hasattr(node, "attrs") else None
+    if reference is not None:
+        try:
+            return _decode(node.file[reference][:])
+        except (KeyError, TypeError, ValueError):
+            pass
+    legacy = group.get("__categories")
+    if isinstance(legacy, h5py.Group) and name in legacy:
+        return _decode(legacy[name][:])
+    return None
+
+
 def _categorical(group: h5py.Group, name: str) -> np.ndarray:
     """One obs column as strings, whether it is stored categorically or as a plain array."""
     node = group[name]
@@ -51,6 +77,18 @@ def _categorical(group: h5py.Group, name: str) -> np.ndarray:
             [c.decode() if isinstance(c, bytes) else str(c) for c in node["categories"][:]]
         )
         return categories[np.asarray(node["codes"][:])]
+    if isinstance(node, h5py.Dataset) and node.dtype.kind in "iu":
+        categories = _legacy_categories(group, name)
+        if categories is not None:
+            codes = np.asarray(node[:])
+            if codes.min() < -1 or codes.max() >= len(categories):
+                raise SystemExit(
+                    f"obs/{name} holds codes from {codes.min()} to {codes.max()} but only "
+                    f"{len(categories)} category names were found, so the column cannot be "
+                    "decoded. Reading it as integers would silently name every cell wrongly."
+                )
+            out = np.where(codes < 0, "nan", categories[np.maximum(codes, 0)])
+            return np.asarray(out)
     values = np.asarray(node[:])
     if values.dtype.kind in "SO":
         return np.asarray([v.decode() if isinstance(v, bytes) else str(v) for v in values])

@@ -426,3 +426,15 @@ def test_spectral_embedding_survives_an_isolated_node() -> None:
     edge_index = np.asarray([[0], [1]], dtype=np.int64)
     embedding, _ = spectral_embedding(4, edge_index, np.ones(1, dtype=np.float32), dim=2)
     assert np.all(np.isfinite(embedding))
+
+
+def test_info_path_is_found_beside_the_detailed_links_file(tmp_path) -> None:
+    """The detailed file is the one the channel work needs, and the only one whose info path
+    the guess used to get wrong: STRING ships no protein.info.detailed, so the `.detailed.`
+    infix has to come out of the guessed name. This failed on the cluster four seconds into a
+    job, having passed every test, because no test gave the loader a realistic filename.
+    """
+    links, info = _detailed(tmp_path, ["p1 p3 0 0 0 0 900 0 0 900"])
+    assert info.name == "9606.protein.info.v12.0.txt"
+    graph = load_string_graph(links, min_score=700, channels=CLEAN_CHANNELS)
+    assert graph.n_edges == 1

@@ -231,8 +231,13 @@ def load_string_graph(
     """
     links = Path(path)
     if info_path is None:
-        # STRING ships the id-to-name table beside the links, under the same version.
-        guess = links.parent / links.name.replace("protein.links", "protein.info")
+        # STRING ships the id-to-name table beside the links, under the same version. The
+        # `.detailed.` infix belongs to the LINKS file alone -- there is no
+        # protein.info.detailed -- so it has to come out of the guessed name, or the one links
+        # file carrying the per-channel columns is the one whose info table cannot be found.
+        guess = links.parent / links.name.replace("protein.links.detailed", "protein.info").replace(
+            "protein.links.full", "protein.info"
+        ).replace("protein.links", "protein.info")
         if not guess.exists():
             raise FileNotFoundError(
                 f"no protein.info file beside {links}. STRING's links file names proteins by "

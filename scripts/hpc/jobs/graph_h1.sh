@@ -40,9 +40,36 @@
 # using the cluster too.
 set -eu
 export PYTHONUNBUFFERED=1
-cd /work3/s225191/geneflow2/code
-export PYTHONPATH=/work3/s225191/geneflow2/code:${PYTHONPATH:-}
+
+# RUN FROM A SNAPSHOT, NOT FROM THE SHARED SYNC DIRECTORY.
+# sync.sh mirrors whatever is checked out on the Mac into /work3/.../code with --delete, and every
+# thread resyncs before submitting. This job spent 23 minutes pending while another thread synced
+# its own branch over the top, so the code that ran was not the code that was submitted: the CLI
+# options this script passes had been replaced by a branch that does not have them. Take a copy at
+# SUBMIT time (see the snapshot step below) and read from that, so queue time cannot change what
+# runs.
+CODE=${GF_CODE:-/work3/s225191/geneflow2/code-graph-h1}
+if [ ! -d "$CODE" ]; then
+  echo "MISSING $CODE. Snapshot the synced tree before submitting:"
+  echo "  sh scripts/hpc/sync.sh && rm -rf $CODE && cp -a /work3/s225191/geneflow2/code $CODE"
+  echo "Refusing to fall back to the shared directory, which another thread may have replaced."
+  exit 1
+fi
+cd "$CODE"
+export PYTHONPATH=$CODE:${PYTHONPATH:-}
 P=/work3/s225191/geneflow2/venv/bin/python
+
+# And prove the snapshot is the right code before spending a node on it. A wrong version here does
+# not fail cleanly -- argparse rejects an unknown option with exit 2 after the job has already
+# claimed its slot, and a version that merely lacks the graph ARMS would run and report a table
+# with arms quietly missing.
+for OPT in --arm-grid --string-channels --gnn-node-features; do
+  if ! $P scripts/run_effects_fit.py --help 2>&1 | grep -q -- "$OPT"; then
+    echo "$CODE/scripts/run_effects_fit.py has no $OPT — this is not the branch this job needs."
+    echo "Re-sync from the branch carrying the graph arms and retake the snapshot."
+    exit 1
+  fi
+done
 D=/work3/s225191/geneflow2/data
 V=/work3/s225191/vcc/data
 R=/work3/s225191/geneflow2/runs
@@ -50,11 +77,12 @@ R=/work3/s225191/geneflow2/runs
 EFFECTS=$D/h1_full.npz
 PANEL=${PANEL:-$R/lm_h1/panel.json}
 LINKS=${LINKS:-$V/string/9606.protein.links.detailed.v12.0.txt.gz}
+INFO=${INFO:-$V/string/9606.protein.info.v12.0.txt.gz}
 CLEAN=$D/string_clean64.npz
 OUT=$R/graph_h1
 mkdir -p "$OUT"
 
-for F in "$EFFECTS" "$PANEL"; do
+for F in "$EFFECTS" "$PANEL" "$INFO"; do
   if [ ! -f "$F" ]; then echo "MISSING $F — this run must score the layer matrix's own panel and effects"; exit 1; fi
 done
 
@@ -74,11 +102,13 @@ if [ -f "$CLEAN" ]; then
   echo "have $CLEAN"
 else
   echo "===== building a frozen embedding of the CLEAN graph ====="
-  $P scripts/embed_graph.py --links "$LINKS" \
+  # --info explicitly: STRING ships no protein.info.detailed, so the name beside the links file
+  # has to be given rather than derived from it.
+  $P scripts/embed_graph.py --links "$LINKS" --info "$INFO" \
     --channels experimental database --min-score 700 --dim 64 --out "$CLEAN"
 fi
 
-GRAPH_ARGS="--string-links $LINKS --string-channels experimental database --string-min-score 700"
+GRAPH_ARGS="--string-links $LINKS --string-info $INFO --string-channels experimental database --string-min-score 700"
 
 # ------------------------------------------------------------ the main table
 # Both frozen layers in one invocation, so the panel, the folds and the inner selection are

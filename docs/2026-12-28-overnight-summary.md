@@ -65,9 +65,37 @@ there, which fits: co-essentiality measures viability similarity, not transcript
 thousand the measurement predicts itself worse than a constant does, so every arm ties and the tie
 says nothing about biology. Above it, gene knowledge helps and STRING carries it.
 
-**The prediction, and it is runnable on existing data.** Deepen KOLF2.1J by pooling cells per
-perturbation toward a thousand and the layers should separate there too. Its best-covered
-perturbations already reach 1,025 cells.
+## 1c. The depth ladder: depth confirmed within one line
+
+H1 differs from the other lines in depth, perturbation count, batch count, gene set and dataset at
+once, so the H1 comparison cannot attribute anything to depth. This ladder can: KOLF2.1J, the 294
+perturbations deep enough to reach every rung, 60 held out and 234 training (near-identical to H1's
+60/240), with panel, control pool, folds and penalty fixed.
+
+| cells per effect | ceiling | floor | bilinear | margin over floor |
+| --- | --- | --- | --- | --- |
+| 41 | 0.0020 | 0.0094 ± 0.0010 | 0.0033 ± 0.0003 | −0.0061 |
+| 96 | 0.0053 | 0.0108 ± 0.0012 | 0.0102 ± 0.0009 | −0.0006 |
+| 200 | 0.0108 | 0.0175 ± 0.0014 | 0.0174 ± 0.0019 | −0.0001 |
+| 400 | 0.0150 | 0.0357 ± 0.0007 | **0.0389 ± 0.0020** | **+0.0032** |
+
+Ceiling and margin both rise monotonically, and the margin changes sign at the deepest rung this line
+can reach — about 1.5x bilinear's own spread and 4x the floor's. **Depth drives the layer benefit,
+with dataset and everything else held fixed.** Linear stays below the floor at every rung.
+
+**Two claims of mine that this does NOT support.** The margin appears *before* the ceiling crosses the
+floor — at 400 cells the margin is positive while the ceiling, 0.0150, is well under the floor,
+0.0357 — so those are two separate consequences of depth rather than one. And extrapolating this
+ceiling trend to H1's 1,071 cells comes nowhere near H1's 0.7047, so H1 is deep *and* something else:
+a cleaner line, 48 batches with controls in every one, or simply larger effects. Depth is necessary
+for the margin; it does not account for H1's absolute numbers.
+
+**The defensible sentence** is therefore the narrow one: more cells per perturbation monotonically
+improve both reproducibility and the measurable benefit of STRING, demonstrated within a single line.
+"Knowledge helps once the measurement can resolve it" has one line's direct support and one line's
+suggestive support, and should not go in as a general rule.
+
+The ladder stops at 400 because only four KOLF2.1J perturbations reach 700 cells.
 
 ## 2. At honest scale on KOLF2.1J, no informed arm beats a constant
 
@@ -159,8 +187,13 @@ STRING beats DepMap in all four lines, by the most where anything moves at all (
   tuning on held-out data.
 - **The four-line table has not been rebuilt at full controls.** Only KOLF2.1J has a streaming
   effects file; the other three lines need one each.
-- **The depth ladder on KOLF2.1J has not been run.** It is the direct test of section 1b's reading and
-  needs no new code.
+- **Why H1's ceiling is 0.7047 when KOLF2.1J's trend predicts nothing like it.** Depth is confirmed but
+  insufficient; the remaining candidates are line quality, batch structure and effect size.
+- **The ladder cannot be extended past 400 cells on this data.** A deeper line or pooled replicates
+  would be needed to test where, or whether, the ceiling crosses the floor.
+- **The flow model has never run on any of this.** Every number in this file is a closed-form arm.
+- **Reader support covers three of the four lines' layouts** — CSC, dense and CSR, all now built; the
+  gap is not readers but that nothing beyond KOLF2.1J has a depth ladder.
 - **H1's result rests on 60 held-out genes and 240 for training**, the smallest split in the study. The
   margin is seven times its fold spread, but the spread itself is twenty times KOLF2.1J's.
 - **Normalisation is not identical across lines.** The X-Atlas export is already reduced to 4,000

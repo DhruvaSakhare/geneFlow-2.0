@@ -184,6 +184,16 @@ def main() -> int:
         help="perturbations with fewer cells are dropped, as in the paper's own preprocessing",
     )
     parser.add_argument("--gene-space", default=None, help="a JSON gene list for the axis")
+    parser.add_argument(
+        "--perturbations",
+        default=None,
+        help="a JSON list of target genes to load, instead of every perturbation in the line. "
+        "KOLF2.1J has 11,688 perturbations and cannot be held at the cell counts this "
+        "measurement needs, and it does not have to be: the technical duplicate is built per "
+        "perturbation, so a defined subset answers the same question on fewer rows. Prefer a "
+        "subset the project already uses — the 294 deep KOLF2.1J perturbations of the depth "
+        "ladder — so the result sits beside an existing table rather than beside nothing.",
+    )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
@@ -209,7 +219,22 @@ def main() -> int:
         if not gene_space:
             raise SystemExit(f"none of {args.gene_space}'s genes are in the shared axis")
     logger.info("gene axis: %d genes", len(gene_space))
-    data = merge_populations(load_populations(specs, gene_space=gene_space), specs)
+
+    target_genes = None
+    if args.perturbations:
+        loaded = json.loads(Path(args.perturbations).read_text())
+        # The project's perturbation lists are written both ways: a bare list, and a dict with
+        # the list under "perturbations". Accept either rather than making the caller know which.
+        target_genes = loaded["perturbations"] if isinstance(loaded, dict) else list(loaded)
+        logger.info(
+            "loading %d of the line's perturbations, from %s",
+            len(target_genes),
+            args.perturbations,
+        )
+
+    data = merge_populations(
+        load_populations(specs, gene_space=gene_space, target_genes=target_genes), specs
+    )
 
     layers: dict[str, dict[str, np.ndarray]] = {}
     for item in args.layers:

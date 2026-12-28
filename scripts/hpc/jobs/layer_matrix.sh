@@ -27,8 +27,45 @@
 #   --set LINE=h1 --set EFFECTS=/work3/s225191/geneflow2/data/h1_effects_channel.npz
 set -e
 export PYTHONUNBUFFERED=1
-cd /work3/s225191/geneflow2/code
-export PYTHONPATH=/work3/s225191/geneflow2/code:$PYTHONPATH
+
+# RUN FROM A SNAPSHOT, NOT FROM THE SHARED TREE.
+#
+# scripts/hpc/sync.sh mirrors a Mac checkout into /work3/.../code with --delete, and several
+# threads re-sync before every submission. A job that PENDS for twenty minutes therefore starts
+# against whatever tree landed last, not the one it was submitted with. This has already happened
+# twice today: once as an argparse error, which is the harmless version, and once as two scripts
+# silently reverting to an older copy.
+#
+# The dangerous version is neither of those. A reverted script missing an ARM rather than an
+# option runs to completion and prints a table with that arm absent, which looks exactly like an
+# arm that lost. So the snapshot is taken at SUBMIT time by the caller and passed in as CODE, and
+# this job refuses to start if the snapshot does not carry what the run needs.
+CODE="${CODE:-/work3/s225191/geneflow2/code}"
+cd "$CODE"
+export PYTHONPATH="$CODE:$PYTHONPATH"
+# Each option is checked in the FILE that has to carry it. Checking a list of files together
+# passes as soon as any one of them matches, which hides exactly the case that bit today: one
+# script reverted while its neighbour stayed current.
+check_option () {
+  if ! grep -q -e "$2" "$CODE/scripts/$1"; then
+    echo "the snapshot at $CODE has a $1 with no $2; it is older than this job." >&2
+    echo "Refusing to run, because a missing option can read as a result, not as an error." >&2
+    exit 3
+  fi
+}
+check_option run_effects_fit.py --inner-max-score
+check_option run_effects_fit.py --ridge-grid
+check_option layer_matrix.py --inner-max-score
+check_option layer_matrix.py --common-panel
+check_option combine_layers.py --equalise-blocks
+for ARM in mean_effect linear bilinear; do
+  if ! grep -q "\"$ARM\"" "$CODE/scripts/run_effects_fit.py"; then
+    echo "the snapshot at $CODE does not mention the $ARM arm. Refusing to run: a table with" >&2
+    echo "an arm silently absent looks exactly like an arm that lost." >&2
+    exit 3
+  fi
+done
+echo "running from snapshot $CODE"
 P=/work3/s225191/geneflow2/venv/bin/python
 D=/work3/s225191/geneflow2/data
 V=/work3/s225191/vcc/data

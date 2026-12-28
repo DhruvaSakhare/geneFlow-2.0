@@ -46,4 +46,5 @@ exec "$ROOT/venv/bin/python" scripts/run_calibration.py "$CONFIG" \
     --held-out-fraction "$HELD" \
     --max-held-out "$MAXHELD" \
     --gene-space "$PANEL" \
+    --chunk-size "${CHUNK:-10000}" \
     --out "$OUT"

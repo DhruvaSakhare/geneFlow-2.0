@@ -283,3 +283,43 @@ def test_restoring_a_baseline_that_was_never_stored_is_refused(tmp_path: Path) -
     )
     assert result.returncode != 0
     assert "stores no control_mean" in result.stdout + result.stderr
+
+
+def test_folds_report_a_spread_and_leave_out_different_perturbations(tmp_path: Path) -> None:
+    """--folds was a declared flag that did nothing; this pins that it now refits per fold."""
+    rng = np.random.default_rng(13)
+    targets = [f"T{i}" for i in range(40)]
+    genes = [f"G{j}" for j in range(8)]
+    effects_path = tmp_path / "e.npz"
+    np.savez_compressed(
+        effects_path,
+        effects=rng.normal(size=(40, 8)).astype(np.float32),
+        targets=np.asarray(targets),
+        genes=np.asarray(genes),
+        n_cells=np.full(40, 218),
+        n_batches=np.full(40, 29),
+    )
+    layer = tmp_path / "l.npz"
+    np.savez_compressed(
+        layer,
+        genes=np.asarray(targets),
+        emb=rng.normal(size=(40, 5)).astype(np.float32),
+        have=np.ones(40, dtype=bool),
+    )
+    held = tmp_path / "h.json"
+    held.write_text(json.dumps(targets[:10]))
+    out = tmp_path / "o.json"
+
+    result = subprocess.run(
+        [
+            sys.executable, "scripts/run_effects_fit.py", str(effects_path),
+            "--target-genes", str(held), "--layers", f"l={layer}",
+            "--kinds", "mean_effect", "linear", "--folds", "4", "--out", str(out),
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert "over 4 folds" in result.stdout
+    written = json.loads(out.read_text())
+    for arm in ("mean_effect", "linear"):
+        assert "fold_sd" in written["results"]["l"][arm], f"{arm} reported no spread"

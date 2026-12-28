@@ -275,10 +275,62 @@ def main() -> int:
             vectors.shape[1],
         )
 
+    def _folds(names: list[str]) -> list[list[str]]:
+        """Training subsets, leaving out one fold of PERTURBATIONS each time.
+
+        The fit's unit is the perturbation, so a fold leaves out rows rather than cells. The spread
+        across folds measures how much the answer depends on which training perturbations were
+        seen -- not the noise in the held-out target, which is shared by every arm and largely
+        cancels when arms are compared on the same genes.
+        """
+        if args.folds <= 1:
+            return [names]
+        slots = np.random.default_rng(args.seed).permutation(len(names)) % args.folds
+        return [
+            [n for n, slot in zip(names, slots, strict=True) if slot != fold]
+            for fold in range(args.folds)
+        ]
+
     results: dict[str, dict] = {}
     for name, features in layers.items():
         covered = sum(1 for t in test_names if t in features)
         logger.info("%s covers %d of %d held-out genes", name, covered, len(test_names))
+        per_fold: dict[str, list[float]] = {}
+        for fold_names in _folds(train_names):
+            fold_train = _population(
+                effects[[index[t] for t in fold_names]], fold_names, genes, baseline
+            )
+            fold_scored = run_baselines(
+                fold_train,
+                test,
+                LINE,
+                cfg={
+                    "bilinear": {"fallback": "bias"},
+                    "linear": {"fallback": "global"},
+                    "mean_effect": {"per_line": True},
+                },
+                gene_features=features,
+                kinds=tuple(args.kinds),
+                target_genes=sorted(test_names),
+                n_cells=1,
+                top_k=50,
+                seed=args.seed,
+            )
+            for arm, metrics in fold_scored.items():
+                per_fold.setdefault(arm, []).append(float(metrics.get("delta_pearson", np.nan)))
+            del fold_scored
+        if args.folds > 1:
+            for arm, values in per_fold.items():
+                print(
+                    f"{name:>8} | {arm}: delta_pearson={np.mean(values):.4f} "
+                    f"+/- {np.std(values):.4f} over {len(values)} folds"
+                )
+            results[name] = {
+                arm: {"delta_pearson": float(np.mean(v)), "fold_sd": float(np.std(v))}
+                for arm, v in per_fold.items()
+            }
+            continue
+
         scored = run_baselines(
             train,
             test,

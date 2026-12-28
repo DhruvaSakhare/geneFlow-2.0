@@ -98,6 +98,25 @@ def _split_half_ceiling(
     return {k: float(v) for k, v in scores.items()}
 
 
+def read_layer(path: str) -> dict[str, np.ndarray]:
+    """Read one layer file into ``gene -> vector``, honouring the ``have`` mask.
+
+    Each stored array is fetched EXACTLY ONCE. ``np.load`` on an .npz is lazy: subscripting the
+    handle decompresses the whole array and returns a fresh copy every time, so indexing
+    ``handle["emb"]`` inside the comprehension decompressed an 18,500-row matrix once per gene.
+    Another thread measured that at 2,808x slower than reading once on a 4,000-row stand-in, and
+    lost three jobs to the memory it costs. The behaviour is identical either way; only the cost
+    differs, which is why it went unnoticed.
+    """
+    with np.load(path, allow_pickle=False) as handle:
+        vectors, genes, have = handle["emb"], handle["genes"], handle["have"]
+        return {
+            str(gene): vectors[row]
+            for row, (gene, ok) in enumerate(zip(genes, have, strict=True))
+            if ok
+        }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config")
@@ -157,14 +176,7 @@ def main() -> int:
         if "=" not in item:
             raise SystemExit(f"--layers takes NAME=PATH, got {item!r}")
         name, _, path = item.partition("=")
-        with np.load(path, allow_pickle=False) as handle:
-            layers[name] = {
-                str(gene): handle["emb"][row]
-                for row, (gene, ok) in enumerate(
-                    zip(handle["genes"], handle["have"], strict=True)
-                )
-                if ok
-            }
+        layers[name] = read_layer(path)
 
     results: dict[str, dict] = {}
     for line in args.lines:

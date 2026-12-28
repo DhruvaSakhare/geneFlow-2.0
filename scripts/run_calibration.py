@@ -194,6 +194,15 @@ def main() -> int:
         "subset the project already uses — the 294 deep KOLF2.1J perturbations of the depth "
         "ladder — so the result sits beside an existing table rather than beside nothing.",
     )
+    parser.add_argument(
+        "--chunk-size",
+        type=int,
+        default=10000,
+        help="rows the loader reads at a time. This, not the cell cap, is what sets the peak: a "
+        "chunk is materialised at the file's FULL gene width before the panel is applied, so "
+        "50,000 rows of an 18,080-gene file is 7 GB of transient before anything is kept. The "
+        "first two H1 runs were killed at 32 and 64 GB with under 2 GB of data to hold.",
+    )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
@@ -202,7 +211,11 @@ def main() -> int:
     specs = [
         dataclasses.replace(
             spec,
-            read=dataclasses.replace(spec.read, max_cells_per_group=args.max_cells_per_group),
+            read=dataclasses.replace(
+                spec.read,
+                max_cells_per_group=args.max_cells_per_group,
+                chunk_size=args.chunk_size,
+            ),
         )
         for spec in specs_from_config(yaml.safe_load(Path(args.config).read_text()))
     ]

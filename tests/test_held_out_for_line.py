@@ -85,3 +85,37 @@ def test_the_list_is_cut_to_the_size_asked_for_and_is_the_same_each_run(tmp_path
     # Deterministic, because a held-out set that moved between runs would make two runs of the same
     # line incomparable without anything in the output saying so.
     assert run() == first
+
+
+def test_restrict_to_narrows_the_pool_before_sampling(tmp_path, monkeypatch):
+    import json
+
+    names = [f"G{i}" for i in range(20)]
+    effects = _effects(tmp_path / "e.npz", names)
+    layer = _layer(tmp_path / "l.npz", names, [True] * len(names))
+    allowed = tmp_path / "allowed.json"
+    allowed.write_text(json.dumps({"perturbations": ["G1", "G2", "G3"]}))
+    out = tmp_path / "held.json"
+    monkeypatch.setattr(
+        "sys.argv",
+        ["held_out_for_line.py", effects, "--layers", f"one={layer}", "--restrict-to",
+         str(allowed), "--size", "240", "--out", str(out)],
+    )
+    assert main() == 0
+    assert json.loads(out.read_text())["perturbations"] == ["G1", "G2", "G3"]
+
+
+def test_a_restriction_sharing_nothing_stops_the_run(tmp_path, monkeypatch):
+    import json
+
+    effects = _effects(tmp_path / "e.npz", ["A"])
+    layer = _layer(tmp_path / "l.npz", ["A"], [True])
+    allowed = tmp_path / "allowed.json"
+    allowed.write_text(json.dumps({"perturbations": ["Z"]}))
+    monkeypatch.setattr(
+        "sys.argv",
+        ["held_out_for_line.py", effects, "--layers", f"one={layer}", "--restrict-to",
+         str(allowed), "--out", str(tmp_path / "h.json")],
+    )
+    with pytest.raises(SystemExit, match="is in"):
+        main()

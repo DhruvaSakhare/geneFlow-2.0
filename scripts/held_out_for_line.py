@@ -25,6 +25,7 @@ from pathlib import Path
 
 import numpy as np
 
+from geneflow.data.gene_lists import read_gene_list
 from geneflow.utils.logging import configure_logging, get_logger
 
 logger = get_logger("held_out_for_line")
@@ -67,6 +68,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("effects", help="the line's prebuilt effects npz")
     parser.add_argument("--layers", nargs="+", required=True, help="name=path.npz")
+    parser.add_argument(
+        "--restrict-to",
+        default=None,
+        help="a gene list to intersect with first, e.g. another line's targets when the held-out "
+        "set has to be rankable from that line. Without it a random 240 of a genome-wide screen "
+        "shares only a fraction with any other line, which is too few to stratify.",
+    )
     parser.add_argument("--size", type=int, default=240)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", required=True)
@@ -74,7 +82,14 @@ def main() -> int:
     configure_logging()
 
     layers = dict(item.split("=", 1) for item in args.layers)
-    genes = covered_by_every_layer(perturbations_with_both_halves(args.effects), layers)
+    names = perturbations_with_both_halves(args.effects)
+    if args.restrict_to:
+        allowed = set(read_gene_list(args.restrict_to))
+        names = [n for n in names if n in allowed]
+        logger.info("%d of them are in %s", len(names), args.restrict_to)
+        if not names:
+            raise SystemExit(f"no perturbation of this line is in {args.restrict_to}")
+    genes = covered_by_every_layer(names, layers)
     if len(genes) > args.size:
         pick = np.random.default_rng(args.seed).choice(len(genes), size=args.size, replace=False)
         genes = [genes[i] for i in sorted(pick)]

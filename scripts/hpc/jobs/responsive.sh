@@ -32,12 +32,27 @@ D=/work3/s225191/geneflow2/data
 V=/work3/s225191/vcc/data
 R=/work3/s225191/geneflow2/runs
 EFFECTS="${EFFECTS:-$D/kolf_full_channel.npz}"
-HELD="${HELD:-$D/layer_overlap_four.json}"
 LINE="${LINE:-kolf}"
+RANKER="${RANKER:-$D/k562ess_effects.npz}"
+
+# The held-out set has to be rankable from the OTHER line, or the clean source has nothing to work
+# with: KOLF's existing 236-gene four-layer panel shares ZERO genes with K562 essential, while
+# KOLF's full target list shares 1,791. So the pool is this line's perturbations that have both
+# halves, are covered by all four layers, AND appear in the ranking line -- and all three sources
+# then rank the same 240 genes, which is what makes comparing the sources mean anything.
+HELD="$D/held_${LINE}_rankable_240.json"
+if [ ! -f "$HELD" ]; then
+  $P -c "import json,sys,numpy as np; h=np.load(sys.argv[1],allow_pickle=False); json.dump({'perturbations':sorted(str(t) for t in h['targets'])}, open(sys.argv[2],'w'))" \
+    "$RANKER" "$D/${LINE}_rankable_targets.json"
+  $P scripts/held_out_for_line.py "$EFFECTS" \
+    --layers string=$V/derived/string64.npz depmap=$V/derived/depmap64.npz \
+      go=$D/go64.npz esmc=$D/esmc64.npz \
+    --restrict-to "$D/${LINE}_rankable_targets.json" --size 240 --out "$HELD"
+fi
 
 for SRC in line half own; do
   EXTRA=""
-  [ "$SRC" = line ] && EXTRA="--from-effects $D/k562ess_effects.npz"
+  if [ "$SRC" = line ]; then EXTRA="--from-effects $RANKER"; fi
   echo "########## selection source: $SRC ##########"
   if ! $P scripts/responsive_strata.py "$EFFECTS" --source "$SRC" $EXTRA \
       --targets "$HELD" --fraction 0.5 --out-prefix "$D/${LINE}_resp_$SRC"; then

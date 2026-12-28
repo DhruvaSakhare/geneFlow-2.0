@@ -38,10 +38,10 @@
 # CPU on purpose: the graph is 18.5k nodes and a few hundred thousand edges, so an epoch is one
 # sparse matmul and a GPU would spend longer queueing than computing. The layer-matrix thread is
 # using the cluster too.
-set -e
+set -eu
 export PYTHONUNBUFFERED=1
 cd /work3/s225191/geneflow2/code
-export PYTHONPATH=/work3/s225191/geneflow2/code:$PYTHONPATH
+export PYTHONPATH=/work3/s225191/geneflow2/code:${PYTHONPATH:-}
 P=/work3/s225191/geneflow2/venv/bin/python
 D=/work3/s225191/geneflow2/data
 V=/work3/s225191/vcc/data

@@ -29,6 +29,7 @@ from pathlib import Path
 
 import numpy as np
 
+from geneflow.data.effects import write_effects_npz
 from geneflow.data.gene_lists import read_gene_list
 from geneflow.utils.logging import configure_logging, get_logger
 
@@ -77,10 +78,38 @@ def main() -> int:
         default=None,
         help="JSON list of the panel's gene symbols; needed to project the size of the write",
     )
+    parser.add_argument(
+        "--effects-out",
+        default=None,
+        help="write within-batch pseudobulk EFFECTS straight to this .npz and never write the "
+        "cells. This is how the line gets read at full depth: our own conversion ran at 50 cells "
+        "a perturbation, so the ~38 cells behind each HCT116 and HEK293T effect was OUR cap and "
+        "not the atlas, and 'only H1 resolves anything' was partly self-inflicted. Writing the "
+        "cells uncapped would cost about 115 GB a line at the 4,000-gene panel, while the arms "
+        "only ever see one mean vector per perturbation -- so the cells are summed as they "
+        "stream and thrown away. Same differencing and the same halves as "
+        "scripts/build_effects.py, because both call geneflow.data.effects.",
+    )
+    parser.add_argument(
+        "--effects-halves",
+        action="store_true",
+        help="with --effects-out, also write two independent halves per perturbation so the "
+        "split-half ceiling can be measured. Without a ceiling a margin cannot be read at all.",
+    )
+    parser.add_argument(
+        "--max-groups",
+        type=int,
+        default=80_000,
+        help="refuse --effects-out if the data has more (target, batch) groups than this. The "
+        "sums are held in memory at one row per group per half, so the cost is knowable in "
+        "advance and worth refusing rather than discovering at 80 GB.",
+    )
     parser.add_argument("--pseudobulk", default=None, help="pb_xatlas_*.npz, to check against")
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
     configure_logging()
+    if args.out and args.effects_out:
+        raise SystemExit("pass --out or --effects-out, not both: they are different products")
 
     import pyarrow.parquet as pq
 
@@ -238,6 +267,13 @@ def main() -> int:
     kept_obs: list = []
     kept_x: list = []
     seen: dict[tuple, int] = {}
+    # --effects-out holds sums rather than cells: one row per (target, batch) group per half,
+    # grown as new groups appear. 4,000 genes at float64 is 32 KB a row, so 80,000 groups over two
+    # halves is about 5 GB and --max-groups refuses anything larger rather than finding out late.
+    group_index: dict[tuple[str, str], int] = {}
+    group_sums: list[np.ndarray] = []
+    group_counts: list[int] = []
+    group_halves: list[int] = []
     for obs, matrix in read_xatlas(
         chosen,
         spec,
@@ -279,9 +315,74 @@ def main() -> int:
             else:
                 seen[bucket] = used + 1
         obs, matrix = obs.loc[keep], matrix[keep]
-        if len(obs):
-            kept_obs.append(obs)
-            kept_x.append(matrix.astype(np.float32))
+        if not len(obs):
+            continue
+        if args.effects_out:
+            # Sum into (target, batch) groups and drop the cells. Halves alternate by arrival
+            # WITHIN a group, which is the same rule build_effects.py applies by position, so the
+            # two halves of a perturbation are independent sets of its cells.
+            kept_targets = obs["gene_target"].to_numpy()
+            kept_samples = obs["sample"].to_numpy()
+            dense = matrix.astype(np.float64)
+            for row in range(len(obs)):
+                key = (str(kept_targets[row]), str(kept_samples[row]))
+                slot = group_index.get(key)
+                if slot is None:
+                    if len(group_index) >= args.max_groups:
+                        raise SystemExit(
+                            f"more than {args.max_groups} (target, batch) groups; raise "
+                            "--max-groups if the memory is there, or narrow --targets. Refusing "
+                            "rather than growing until the job is killed."
+                        )
+                    slot = len(group_index)
+                    group_index[key] = slot
+                    group_sums.append(np.zeros((2, dense.shape[1])))
+                    group_counts.append(0)
+                    group_halves.append(0)
+                half = group_halves[slot] % 2 if args.effects_halves else 0
+                group_sums[slot][half] += dense[row]
+                group_counts[slot] += 1
+                group_halves[slot] += 1
+            continue
+        kept_obs.append(obs)
+        kept_x.append(matrix.astype(np.float32))
+
+    if args.effects_out:
+        if not group_index:
+            raise SystemExit("refusing to write: the conversion summed no cells")
+        keys = list(group_index)
+        order = np.argsort([group_index[k] for k in keys])
+        keys = [keys[i] for i in order]
+        counts = np.asarray(group_counts, dtype=np.float64)
+        fine = np.stack([group_sums[group_index[k]] for k in keys])
+        logger.info(
+            "%d (target, batch) groups over %d targets and %d batches",
+            len(keys),
+            len({t for t, _ in keys}),
+            len({b for _, b in keys}),
+        )
+        if args.effects_halves:
+            sums = fine.reshape(len(keys) * 2, -1)
+            fine_counts = np.zeros(len(keys) * 2)
+            for slot, key in enumerate(keys):
+                total = group_counts[group_index[key]]
+                fine_counts[slot * 2] = (total + 1) // 2
+                fine_counts[slot * 2 + 1] = total // 2
+        else:
+            sums = fine[:, 0, :]
+            fine_counts = counts
+        return write_effects_npz(
+            sums=sums,
+            counts=counts,
+            fine_counts=fine_counts,
+            group_target=np.asarray([t for t, _ in keys]),
+            group_batch=np.asarray([b for _, b in keys]),
+            genes=list(genes),
+            control_label=control_label,
+            out=args.effects_out,
+            halves=args.effects_halves,
+            target_col="gene_target",
+        )
 
     if not kept_obs:
         raise SystemExit("refusing to write: the conversion kept no cells")

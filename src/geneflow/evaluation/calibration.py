@@ -382,9 +382,8 @@ def build_context(
         # shrinks the statistic and leaks across the halves.
         rest_mean, rest_var, rest_n = _rest_statistics(total, squares, count, cells)
 
-        truth_scores, _ = welch_degs(truth_cells, rest_mean, rest_var, rest_n)
+        truth_scores, truth_pvalues = welch_degs(truth_cells, rest_mean, rest_var, rest_n)
         _, duplicate_pvalues = welch_degs(duplicate_cells, rest_mean, rest_var, rest_n)
-        _, truth_pvalues = welch_degs(truth_cells, rest_mean, rest_var, rest_n)
 
         weights = deg_weights(truth_scores)
         if weights.sum() <= 0:

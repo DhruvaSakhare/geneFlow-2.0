@@ -47,3 +47,36 @@ def test_codes_beyond_the_category_list_stop_the_run(tmp_path):
     path = _write(tmp_path / "c.h5ad", [0, 9], ["AARS", "non-targeting"], reference=False)
     with pytest.raises(SystemExit, match="cannot be decoded"):
         _categorical(h5py.File(path, "r")["obs"], "gene")
+
+
+def test_panel_decodes_a_categorical_var_column(tmp_path):
+    """The panel's gene names come through the same decode, or the panel is a list of numbers.
+
+    GSE264667 stores var/gene_name as codes too. A panel of '4230' and '5304' is a valid gene list
+    as far as the panel writer is concerned, so this only surfaces one step later as "none of the
+    panel's genes are in this file's var" -- after a build has been queued and waited for.
+    """
+    import json
+
+    from scripts.expressed_panel import detected_in_h5ad
+
+    path = tmp_path / "d.h5ad"
+    with h5py.File(path, "w") as handle:
+        obs = handle.create_group("obs")
+        obs.create_dataset("gene", data=np.array([2, 2, 0], dtype=np.int32))
+        obs.create_group("__categories").create_dataset(
+            "gene", data=np.asarray([b"AARS", b"ZW10", b"non-targeting"])
+        )
+        var = handle.create_group("var")
+        var.create_dataset("gene_name", data=np.array([1, 0], dtype=np.int16))
+        var.create_group("__categories").create_dataset("gene_name", data=np.asarray([b"B", b"A"]))
+        handle.create_dataset("X", data=np.array([[1.0, 0.0], [2.0, 0.0], [0.0, 5.0]]))
+
+    genes, counts, cells = detected_in_h5ad(
+        str(path), target_col="gene", control_label="non-targeting", var_key="gene_name",
+        row_block=8,
+    )
+    assert list(genes) == ["A", "B"]
+    assert cells == 2
+    assert list(counts) == [2, 0]
+    assert json.dumps(list(genes))

@@ -56,7 +56,11 @@ def detected_in_h5ad(
         name = var_key if var_key in var else var.attrs.get("_index", "_index")
         if isinstance(name, bytes):
             name = name.decode()
-        genes = _strings(var[name][:]) if name in var else _strings(var["_index"][:])
+        # Through _categorical, not a plain read: GSE264667 stores var/gene_name as integer codes
+        # with the names in var/__categories/gene_name, so reading it directly gives a panel of
+        # '4230' and '5304'. That is not an error here -- a panel of numbers is a valid gene list,
+        # and it only surfaces one step later as "none of the panel's genes are in this file's var".
+        genes = _categorical(var, name if name in var else "_index")
 
         is_control = targets == control_label
         if not is_control.any():

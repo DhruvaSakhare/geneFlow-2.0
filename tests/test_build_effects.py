@@ -346,3 +346,84 @@ def test_subsampled_controls_change_the_effects_and_keep_the_counts_honest(
         assert not np.allclose(a["effects"][0], b["effects"][0], atol=1e-3), (
             "subsampling the controls left the effect unchanged, so the cells were still counted"
         )
+
+
+def _write_dense_h5ad(path: Path, counts, targets, batches, genes, var_key="symbol") -> None:
+    """A dense .h5ad with no total-counts column, as the X-Atlas exports are."""
+    with h5py.File(path, "w") as f:
+        f.create_dataset("X", data=counts.astype(np.float32))
+        var = f.create_group("var")
+        var.create_dataset(var_key, data=np.asarray(genes, dtype="S16"))
+        obs = f.create_group("obs")
+        obs.create_dataset("_index", data=np.asarray([str(i) for i in range(len(targets))], "S8"))
+        obs.create_dataset("gene_target", data=np.asarray(targets, dtype="S24"))
+        obs.create_dataset("sample", data=np.asarray(batches, dtype="S24"))
+
+
+def test_a_dense_file_gives_the_same_effects_as_the_sparse_path(tmp_path: Path) -> None:
+    """The two layouts must agree, or a per-line comparison is comparing readers.
+
+    The dense file also carries no total-counts column, so this covers summing library sizes from
+    the matrix as well.
+    """
+    rng = np.random.default_rng(5)
+    genes = [f"G{i}" for i in range(6)]
+    panel = ["G1", "G2", "G4"]
+    n = 40
+    targets = ["NTC"] * 16 + ["AAA"] * 12 + ["BBB"] * 12
+    batches = [f"s{i % 2}" for i in range(n)]
+    counts = rng.poisson(6.0, (n, len(genes))).astype(np.float32)
+
+    panel_path = tmp_path / "p.json"
+    panel_path.write_text(json.dumps(panel))
+
+    sparse_h5 = tmp_path / "sparse.h5ad"
+    _write_h5ad(sparse_h5, counts, targets, batches, genes)
+    sparse_out = tmp_path / "sparse.npz"
+    assert _run(
+        sparse_h5, panel_path, sparse_out, "--batch-col", "channel", "--control-label", "NTC"
+    ).returncode == 0
+
+    dense_h5 = tmp_path / "dense.h5ad"
+    _write_dense_h5ad(dense_h5, counts, targets, batches, genes)
+    dense_out = tmp_path / "dense.npz"
+    result = _run(
+        dense_h5, panel_path, dense_out, "--batch-col", "sample", "--control-label", "NTC",
+        "--var-key", "symbol", "--row-block", "7",
+    )
+    assert result.returncode == 0, result.stderr[-2500:]
+    assert "summed from the matrix" in result.stdout + result.stderr
+
+    with np.load(sparse_out, allow_pickle=False) as a, np.load(dense_out, allow_pickle=False) as b:
+        assert [str(t) for t in a["targets"]] == [str(t) for t in b["targets"]]
+        np.testing.assert_allclose(a["effects"], b["effects"], rtol=1e-5, atol=1e-6)
+
+
+def test_the_wrong_var_key_is_refused_rather_than_matching_nothing(tmp_path: Path) -> None:
+    """Reading _index on a symbol file yields no panel overlap, which must not pass silently."""
+    genes = ["G0", "G1"]
+    counts = np.ones((4, 2), dtype=np.float32)
+    dense_h5 = tmp_path / "d.h5ad"
+    _write_dense_h5ad(dense_h5, counts, ["AAA"] * 2 + ["NTC"] * 2, ["s0"] * 4, genes)
+    panel_path = tmp_path / "p.json"
+    panel_path.write_text(json.dumps(genes))
+
+    result = _run(
+        dense_h5, panel_path, tmp_path / "o.npz", "--control-label", "NTC", "--var-key", "_index"
+    )
+    assert result.returncode != 0
+
+
+def test_a_sparse_file_without_library_sizes_is_refused(tmp_path: Path) -> None:
+    """Summing them would need every gene's column, which the csc path exists to avoid."""
+    genes = ["G0", "G1"]
+    h5 = tmp_path / "s.h5ad"
+    _write_h5ad(h5, np.ones((4, 2), np.float32), ["AAA"] * 2 + ["NTC"] * 2, ["c0"] * 4, genes)
+    with h5py.File(h5, "a") as f:
+        del f["obs"]["total_counts"]
+    panel_path = tmp_path / "p.json"
+    panel_path.write_text(json.dumps(genes))
+
+    result = _run(h5, panel_path, tmp_path / "o.npz", "--control-label", "NTC")
+    assert result.returncode != 0
+    assert "dense export" in result.stdout + result.stderr

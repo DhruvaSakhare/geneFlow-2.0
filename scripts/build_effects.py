@@ -63,7 +63,25 @@ def main() -> int:
     parser.add_argument("--target-col", default="gene_target")
     parser.add_argument("--batch-col", default=None, help="omit for a pooled difference")
     parser.add_argument("--control-label", default="non-targeting")
-    parser.add_argument("--total-counts-col", default="total_counts")
+    parser.add_argument(
+        "--total-counts-col",
+        default="total_counts",
+        help="obs column holding each cell's library size. Where the file has none, the totals are "
+        "summed from the matrix itself, which needs every gene and not just the panel.",
+    )
+    parser.add_argument(
+        "--var-key",
+        default="_index",
+        help="the var column holding gene symbols. KOLF2.1J uses _index; the X-Atlas files use "
+        "symbol, and reading the wrong one silently matches no panel gene.",
+    )
+    parser.add_argument(
+        "--row-block",
+        type=int,
+        default=20000,
+        help="cells per read for a dense matrix. Dense files have no per-gene slice, so they are "
+        "read in row blocks at full width and narrowed to the panel in memory.",
+    )
     parser.add_argument("--target-sum", type=float, default=1e4)
     parser.add_argument("--min-cells", type=int, default=2)
     parser.add_argument(
@@ -91,7 +109,7 @@ def main() -> int:
         raise SystemExit(f"{args.panel} holds no gene list")
 
     with h5py.File(args.h5ad, "r") as handle:
-        var = _categorical(handle["var"], "_index")
+        var = _categorical(handle["var"], args.var_key)
         obs = handle["obs"]
         targets = _categorical(obs, args.target_col)
         batches = (
@@ -99,12 +117,19 @@ def main() -> int:
             if args.batch_col
             else np.zeros(len(targets), dtype="<U1")
         )
-        totals = np.asarray(obs[args.total_counts_col][:], dtype=np.float64)
-        if totals.ndim != 1 or totals.shape[0] != targets.shape[0]:
-            raise SystemExit(
-                f"{args.total_counts_col} has shape {totals.shape} for {targets.shape[0]} cells"
+        if args.total_counts_col in obs:
+            totals = np.asarray(obs[args.total_counts_col][:], dtype=np.float64)
+            if totals.ndim != 1 or totals.shape[0] != targets.shape[0]:
+                raise SystemExit(
+                    f"{args.total_counts_col} has shape {totals.shape} for "
+                    f"{targets.shape[0]} cells"
+                )
+        else:
+            totals = None  # summed from the matrix below, which needs the whole width
+            logger.info(
+                "no %s column; library sizes will be summed from the matrix",
+                args.total_counts_col,
             )
-        totals[totals <= 0] = 1.0  # a cell with no counts contributes zeros, not a division error
 
         position = {gene: i for i, gene in enumerate(var)}
         columns = [(gene, position[gene]) for gene in panel if gene in position]
@@ -169,7 +194,6 @@ def main() -> int:
         else:
             keep_mask = None
 
-        scale = args.target_sum / totals  # per cell, applied before log1p
         if keep_mask is not None:
             # Zero scale contributes nothing to a sum and the counts are recomputed below, so the
             # dropped cells leave no trace rather than being averaged in with weight zero.
@@ -184,30 +208,64 @@ def main() -> int:
             fine_of_padded = False
 
         X = handle["X"]
-        if dict(X.attrs).get("encoding-type") != "csc_matrix":
+        encoding = dict(X.attrs).get("encoding-type")
+        dense = isinstance(X, h5py.Dataset)
+        if not dense and encoding != "csc_matrix":
             raise SystemExit(
-                f"X is {dict(X.attrs).get('encoding-type')!r}; this reader needs csc_matrix, "
-                "where each gene is one contiguous slice. A csr file would have to be read by "
-                "cell blocks instead, which is a different function rather than a flag."
+                f"X is {encoding!r}; this reader handles csc_matrix, where each gene is one "
+                "contiguous slice, and dense arrays, which are read in row blocks. A csr file "
+                "would need its own path rather than a flag, since its indptr indexes cells."
             )
-        indptr = np.asarray(X["indptr"][:])
-        data, indices = X["data"], X["indices"]
 
         sums = np.zeros((n_fine, len(columns)), dtype=np.float64)
-        for out_col, (_, var_col) in enumerate(columns):
-            start, stop = int(indptr[var_col]), int(indptr[var_col + 1])
-            if stop <= start:
-                continue
-            rows = np.asarray(indices[start:stop])
-            values = np.asarray(data[start:stop], dtype=np.float64)
-            # log1p per value, before any summing. Doing it after would compute a different
-            # quantity that would still look like an expression level.
-            transformed = np.log1p(values * scale[rows])
-            sums[:, out_col] = np.bincount(
-                fine_of[rows], weights=transformed, minlength=n_fine
-            )
-            if out_col % 500 == 0:
-                logger.info("  %d of %d panel genes", out_col, len(columns))
+        if dense:
+            # No per-gene slice exists, so read row blocks at full width and narrow in memory.
+            # The library sizes come from the same blocks when obs has no column for them, which
+            # is why the full width is read rather than just the panel.
+            panel_cols = np.asarray([var_col for _, var_col in columns])
+            if totals is None:
+                totals = np.zeros(len(targets), dtype=np.float64)
+                for start in range(0, len(targets), args.row_block):
+                    block = np.asarray(X[start : start + args.row_block], dtype=np.float64)
+                    totals[start : start + len(block)] = block.sum(axis=1)
+                totals[totals <= 0] = 1.0
+                logger.info("library sizes summed from the matrix")
+            scale = args.target_sum / totals
+            for start in range(0, len(targets), args.row_block):
+                block = np.asarray(X[start : start + args.row_block], dtype=np.float64)
+                rows = np.arange(start, start + len(block))
+                transformed = np.log1p(block[:, panel_cols] * scale[rows][:, None])
+                for out_col in range(len(columns)):
+                    sums[:, out_col] += np.bincount(
+                        fine_of[rows], weights=transformed[:, out_col], minlength=n_fine
+                    )
+                logger.info("  %d of %d cells", min(start + args.row_block, len(targets)),
+                            len(targets))
+        else:
+            if totals is None:
+                raise SystemExit(
+                    f"this file has no {args.total_counts_col} column and a sparse matrix. "
+                    "Summing library sizes here would need every gene's column, which is the one "
+                    "thing the csc path exists to avoid; add the column or use a dense export."
+                )
+            totals[totals <= 0] = 1.0
+            scale = args.target_sum / totals
+            indptr = np.asarray(X["indptr"][:])
+            data, indices = X["data"], X["indices"]
+            for out_col, (_, var_col) in enumerate(columns):
+                start, stop = int(indptr[var_col]), int(indptr[var_col + 1])
+                if stop <= start:
+                    continue
+                rows = np.asarray(indices[start:stop])
+                values = np.asarray(data[start:stop], dtype=np.float64)
+                # log1p per value, before any summing. Doing it after would compute a different
+                # quantity that would still look like an expression level.
+                transformed = np.log1p(values * scale[rows])
+                sums[:, out_col] = np.bincount(
+                    fine_of[rows], weights=transformed, minlength=n_fine
+                )
+                if out_col % 500 == 0:
+                    logger.info("  %d of %d panel genes", out_col, len(columns))
 
     if fine_of_padded:
         # Drop the bucket the excluded cells were sent to; it is not a group.

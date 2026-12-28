@@ -111,6 +111,18 @@ for f in "$STRING" "$DEPMAP" "$GO" "$ESMC"; do
   [ -f "$f" ] || { echo "layer file missing: $f" >&2; ls -la $D/*.npz $V/derived/*.npz >&2 || true; exit 2; }
 done
 
+# Capping the inner selection folds is what makes penalty tuning affordable on a line with
+# thousands of perturbations: a selection pass costs time proportional to perturbations scored, and
+# ranking four penalties needs far less precision than reporting a score. Reported scores always
+# use the whole fold. 0 means no cap, which is right on a small line such as H1.
+INNER_MAX="${INNER_MAX:-0}"
+MAX_ARG=""
+# An `[ ... ] && ...` here would return non-zero when the cap is off and `set -e` would end the job
+# before it ran anything, so this is spelled as an if.
+if [ "$INNER_MAX" -gt 0 ]; then
+  MAX_ARG="--inner-max-score $INNER_MAX"
+fi
+
 HELD="${HELD:-$D/layer_overlap_four.json}"
 [ -f "$HELD" ] || { echo "held-out gene list missing: $HELD" >&2; exit 2; }
 
@@ -120,7 +132,7 @@ $P scripts/layer_matrix.py "$EFFECTS" \
   --layer string="$STRING" --layer depmap="$DEPMAP" \
   --layer go="$GO" --layer esmc="$ESMC" \
   --match-width "$WIDTH" --folds "$FOLDS" --inner-folds "$INNER" \
-  --ridge-grid $GRID \
+  --ridge-grid $GRID $MAX_ARG \
   --out-dir "$OUT/matched"
 
 # Native width second: where the two disagree the gap is the capacity effect, which is worth
@@ -132,7 +144,7 @@ $P scripts/layer_matrix.py "$EFFECTS" \
   --layer string="$STRING" --layer depmap="$DEPMAP" \
   --layer go="$GO" --layer esmc="$ESMC" \
   --folds "$FOLDS" --inner-folds "$INNER" \
-  --ridge-grid $GRID \
+  --ridge-grid $GRID $MAX_ARG \
   --out-dir "$OUT/native"
 
 echo "===== done: $OUT ====="

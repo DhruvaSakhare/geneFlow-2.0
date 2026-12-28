@@ -59,6 +59,22 @@ from geneflow.utils.logging import get_logger
 
 logger = get_logger("calibration")
 
+def peak_memory_gb() -> float:
+    """Peak resident memory of this process, in GB.
+
+    Logged at each stage of :func:`build_context` rather than left to a job's exit summary. Three
+    runs of this measurement were killed by the memory limit before anything was printed, and in
+    each case the exit summary gave one number for the whole process — which cannot distinguish
+    "the loader is expensive" from "the scoring leaks". A per-stage high-water mark can.
+    """
+    import resource
+    import sys
+
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    # ru_maxrss is kilobytes on Linux and bytes on macOS.
+    return peak / (1024**2) if sys.platform != "darwin" else peak / (1024**3)
+
+
 #: The least cells a perturbation may have and still be evaluated. Below four there is no
 #: technical duplicate at all (two cells a side is the minimum for a variance), and the authors
 #: discard anything under twelve measured cells before their pipeline starts. Twelve is kept here;
@@ -361,12 +377,35 @@ def build_context(
         if reference is not None
         else [np.asarray(c) for c in held_out.values()]
     )
+    logger.info(
+        "%s: %d held-out populations, %d reference populations, control %s, peak %.1f GB",
+        line,
+        len(held_out),
+        len(reference_populations),
+        control.shape,
+        peak_memory_gb(),
+    )
     total, squares, count = _pooled_statistics(reference_populations)
+    logger.info(
+        "%s: reference population is %d cells over %d genes, peak %.1f GB",
+        line,
+        count,
+        width,
+        peak_memory_gb(),
+    )
 
     rng = np.random.default_rng(seed)
     perturbations: dict[str, PerturbationReference] = {}
     dropped = 0
-    for gene in sorted(held_out):
+    for position, gene in enumerate(sorted(held_out)):
+        if position % 20 == 0:
+            logger.info(
+                "%s: perturbation %d of %d, peak %.1f GB",
+                line,
+                position,
+                len(held_out),
+                peak_memory_gb(),
+            )
         cells = np.asarray(held_out[gene], dtype=np.float64)
         if cells.ndim != 2 or cells.shape[1] != width:
             raise ValueError(f"{gene}: cells are {cells.shape}, expected (n, {width})")

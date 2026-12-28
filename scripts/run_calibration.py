@@ -49,7 +49,7 @@ from geneflow.data.harmonise import GeneSpacePolicy, build_gene_space
 from geneflow.data.loaders import dataset_feature_axis, load_populations
 from geneflow.data.multi import merge_populations
 from geneflow.data.registry import specs_from_config
-from geneflow.evaluation.calibration import aggregate, build_context
+from geneflow.evaluation.calibration import aggregate, build_context, peak_memory_gb
 from geneflow.models.predictor import PopulationData
 from geneflow.utils.logging import configure_logging, get_logger
 
@@ -247,6 +247,16 @@ def main() -> int:
 
     data = merge_populations(
         load_populations(specs, gene_space=gene_space, target_genes=target_genes), specs
+    )
+    held_bytes = sum(array.nbytes for array in data.perturbed.values()) + sum(
+        array.nbytes for array in data.control.values()
+    )
+    logger.info(
+        "loaded %d perturbed populations and %d controls, %.2f GB of matrices, peak %.1f GB",
+        len(data.perturbed),
+        len(data.control),
+        held_bytes / (1024**3),
+        peak_memory_gb(),
     )
 
     layers: dict[str, dict[str, np.ndarray]] = {}

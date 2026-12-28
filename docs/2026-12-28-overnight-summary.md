@@ -5,12 +5,15 @@ supersedes an earlier one, the earlier one is named.
 
 ## The one-paragraph version
 
-With control cells properly estimated, the mean-effect floor on KOLF2.1J is **0.0384 ± 0.0005**, and
-the best informed arm scores **0.0384 ± 0.0006** — the same number. The 0.64 floor this project has
-been measuring against all week was an artefact of a 50-cell control mean, which injects one shared
-component into every perturbation's effect, and a constant predicts a shared component perfectly. The
-one place where information layers clearly help is the cell line with almost no training
-perturbations.
+Two findings, and the second depends on the first. **One:** the 0.64 floor this project measured
+against all week was an artefact of a 50-cell control mean, which injects one shared component into
+every effect that a constant predicts perfectly; rebuilt from all the controls, KOLF2.1J's floor is
+0.0384 and the best arm ties it. **Two:** once every line is rebuilt that way, what separates them is
+**cells per perturbation**. H1, with about a thousand cells behind each effect, is the only line whose
+measurement is more reproducible than a constant — ceiling 0.7047 — and it is the only line where a
+layer beats the floor, STRING bilinear by +0.061 at roughly seven times its fold spread, with STRING
+over DepMap by +0.058. Everywhere else the ceiling sits *below* the floor, so there is nothing to
+resolve and every arm ties. The ties were the instrument.
 
 ## 1. The floor is control noise
 
@@ -42,7 +45,31 @@ residual result, the layer grid, the five-fold error bars, and the four-line tab
 were computed consistently, so arm-against-arm comparisons on identical effects survive; the scale
 does not.
 
-## 2. At honest scale, no informed arm beats a constant
+## 1b. All four lines at the full control pool
+
+Five folds each, each line on its own held-out split, every line rebuilt from all its controls.
+
+| line | cells per effect | ceiling | floor | STRING bilinear | margin |
+| --- | --- | --- | --- | --- | --- |
+| **H1** | **1,071** | **0.7047** | 0.2023 ± 0.0039 | **0.2632 ± 0.0084** | **+0.061** |
+| KOLF2.1J | 218 | 0.0149 | 0.0384 ± 0.0005 | 0.0384 ± 0.0006 | 0.0000 |
+| HEK293T | 34 | 0.0352 | 0.1144 ± 0.0002 | 0.1136 ± 0.0002 | −0.0008 |
+| HCT116 | 38 | 0.0170 | 0.1079 ± 0.0002 | 0.1069 ± 0.0004 | −0.0010 |
+
+H1 is the only line whose **ceiling exceeds its floor**, and the only line where a layer beats the
+floor. On H1, STRING bilinear also beats DepMap bilinear by +0.058 (0.2632 against 0.2052) — the first
+layer difference in this project that is large against its own error bars. DepMap ties the floor
+there, which fits: co-essentiality measures viability similarity, not transcriptional similarity.
+
+**The reading.** Cells per perturbation decide whether the question is askable. Below roughly a
+thousand the measurement predicts itself worse than a constant does, so every arm ties and the tie
+says nothing about biology. Above it, gene knowledge helps and STRING carries it.
+
+**The prediction, and it is runnable on existing data.** Deepen KOLF2.1J by pooling cells per
+perturbation toward a thousand and the layers should separate there too. Its best-covered
+perturbations already reach 1,025 cells.
+
+## 2. At honest scale on KOLF2.1J, no informed arm beats a constant
 
 Five folds over the training perturbations, full control pool, 236 held-out genes, STRING:
 
@@ -104,9 +131,10 @@ STRING beats DepMap in all four lines, by the most where anything moves at all (
 
 ## 4. Retractions and corrections
 
-0. **The substitutes reading of section 3 is retracted**, refuted by the ladder in that section on the
-   same cell line with error bars. I posted it as the night's real result about four hours before
-   refuting it.
+0. **The substitutes reading of section 3 is retracted twice over.** The ladder in that section
+   refutes it on KOLF2.1J, and section 1b explains H1 instead: it is not that H1 has few
+   perturbations, it is that H1 has deep cells. Perturbation count and cell depth are confounded in
+   H1 and I read the wrong one, twice, having posted each reading as the result.
 
 1. **The residual arm is bit-identical to plain bilinear on a single training line.** The wrapper
    subtracts a *per-line* mean, which with one line is the global mean that the inner arm's intercept
@@ -131,12 +159,13 @@ STRING beats DepMap in all four lines, by the most where anything moves at all (
   tuning on held-out data.
 - **The four-line table has not been rebuilt at full controls.** Only KOLF2.1J has a streaming
   effects file; the other three lines need one each.
-- **Why H1 gains where KOLF2.1J does not** is open, and the obvious explanation is now excluded.
-- **The other three lines need a different reader.** The X-Atlas files store X densely with a `symbol`
-  var key; H1 is CSR across three files; none carries a total-counts column. The streaming builder
-  handles CSC with `_index` and a counts column, so the four-line table cannot be restated at the full
-  control pool without that work. The 50-control version stays, labelled superseded, because the gap
-  between the two IS the control-noise finding.
+- **The depth ladder on KOLF2.1J has not been run.** It is the direct test of section 1b's reading and
+  needs no new code.
+- **H1's result rests on 60 held-out genes and 240 for training**, the smallest split in the study. The
+  margin is seven times its fold spread, but the spread itself is twenty times KOLF2.1J's.
+- **Normalisation is not identical across lines.** The X-Atlas export is already reduced to 4,000
+  genes, so its library sizes are sums over those genes, while KOLF2.1J's and H1's come from their full
+  var axes. This bears on comparing absolute scores between lines, not on the within-line margins.
 - **The flow model has not run.** It was last in the order and the night went on the closed-form
   arms and on the control artefact.
 

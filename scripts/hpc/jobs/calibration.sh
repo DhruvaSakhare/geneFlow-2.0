@@ -29,6 +29,11 @@ OUT=${OUT:-$ROOT/runs/calibration_${NAME}.json}
 cd "$CODE"
 mkdir -p "$(dirname "$OUT")" logs
 
+# The shared venv has geneflow installed from the OTHER working tree, which the layer-matrix and
+# GNN threads are using. Prepending this tree's src keeps the two from stepping on each other:
+# this job runs this branch's code, and nothing is installed over theirs.
+export PYTHONPATH="$CODE/src${PYTHONPATH:+:$PYTHONPATH}"
+
 echo "=== calibration: $NAME ==="
 echo "config=$CONFIG line=$LINE cells=$CELLS held=$HELD/$MAXHELD panel=$PANEL"
 echo "commit=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"

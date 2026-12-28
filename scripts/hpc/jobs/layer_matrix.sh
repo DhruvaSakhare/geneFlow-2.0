@@ -75,6 +75,8 @@ for ARM in mean_effect linear bilinear; do
 done
 echo "running from snapshot $CODE"
 P=/work3/s225191/geneflow2/venv/bin/python
+CHECK="$CODE/scripts/hpc/jobs/import_check.sh"
+if [ -f "$CHECK" ]; then . "$CHECK"; else echo "import_check.sh not found at $CHECK" >&2; exit 5; fi
 D=/work3/s225191/geneflow2/data
 V=/work3/s225191/vcc/data
 

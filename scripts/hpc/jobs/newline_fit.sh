@@ -21,6 +21,8 @@ CODE="${CODE:-/work3/s225191/geneflow2/code}"
 cd "$CODE"
 export PYTHONPATH="$CODE/src:$CODE:$PYTHONPATH"
 P=/work3/s225191/geneflow2/venv/bin/python
+CHECK="$CODE/scripts/hpc/jobs/import_check.sh"
+if [ -f "$CHECK" ]; then . "$CHECK"; else echo "import_check.sh not found at $CHECK" >&2; exit 5; fi
 D=/work3/s225191/geneflow2/data
 V=/work3/s225191/vcc/data
 OUT="${OUT:-/work3/s225191/geneflow2/runs/lm_$LINE}"

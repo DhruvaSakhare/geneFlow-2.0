@@ -23,6 +23,10 @@
 # "genome-wide averages over genes that do nothing", which is a different and better claim. If only
 # `own` resolves, the stratification bought nothing and the selection was the whole effect.
 set -e
+# `bsub < file` runs the job from a copy LSF makes, so $0 is not in jobs/ and the guard has
+# to be found by CODE instead.
+GUARD="${CODE:-/work3/s225191/geneflow2/code}/scripts/hpc/jobs/cpu_only.sh"
+if [ -f "$GUARD" ]; then . "$GUARD"; else echo "cpu_only.sh not found at $GUARD" >&2; exit 4; fi
 export PYTHONUNBUFFERED=1
 CODE="${CODE:-/work3/s225191/geneflow2/code}"
 cd "$CODE"
@@ -70,6 +74,14 @@ for SRC in line half own; do
       --layers string=$V/derived/string64.npz \
       --kinds mean_effect linear bilinear --folds 5 --inner-folds 2 --seed 0 \
       --ridge-grid 0.01 1 100 10000 --inner-max-score 400 --split-half \
+      --out "$R/resp_${LINE}_${SRC}_${STRAT}_ceiling.json"
+    # Two passes, because --split-half returns before any arm is fitted: one run gives the ceiling
+    # and nothing else, and a stratum with a ceiling but no arms answers half the question.
+    $P scripts/run_effects_fit.py "$EFFECTS" \
+      --target-genes "$F" \
+      --layers string=$V/derived/string64.npz \
+      --kinds mean_effect linear bilinear --folds 5 --inner-folds 2 --seed 0 \
+      --ridge-grid 0.01 1 100 10000 --inner-max-score 400 \
       --out "$R/resp_${LINE}_${SRC}_${STRAT}.json"
   done
 done

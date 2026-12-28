@@ -561,3 +561,50 @@ def test_a_cap_larger_than_the_inner_fold_changes_nothing(tmp_path: Path) -> Non
         return json.loads(out.read_text())["results"]["l"]["linear"]
 
     assert run([]) == run(["--inner-max-score", "100000"])
+
+
+def test_the_ceiling_is_reported_at_half_depth_and_at_full_depth(tmp_path, capsys):
+    """Both figures, because an arm can sit above the raw one without anything being wrong.
+
+    The halves each hold half the cells; the arms predict the effect built from all of them. On
+    K562 essential a STRING arm scored 0.2806 against a raw ceiling of 0.2763, which reads as
+    impossible until you notice the two numbers measure different things.
+    """
+    import json
+
+    from scripts.run_effects_fit import main
+
+    names = [f"G{i}" for i in range(8)]
+    rng = np.random.default_rng(0)
+    truth = rng.normal(size=(len(names), 6))
+    noise = 0.4
+    path = tmp_path / "e.npz"
+    np.savez(
+        path,
+        targets=np.asarray(names),
+        genes=np.asarray([f"g{i}" for i in range(6)]),
+        effects=truth,
+        effects_half0=truth + noise * rng.normal(size=truth.shape),
+        effects_half1=truth + noise * rng.normal(size=truth.shape),
+    )
+    held = tmp_path / "held.json"
+    held.write_text(json.dumps({"perturbations": names[:4]}))
+    out = tmp_path / "out.json"
+    layer = tmp_path / "l.npz"
+    np.savez(layer, genes=np.asarray(names), have=np.asarray([True] * len(names)),
+             emb=rng.normal(size=(len(names), 4)))
+
+    import sys
+
+    sys.argv = [
+        "run_effects_fit.py", str(path), "--target-genes", str(held),
+        "--layers", f"string={layer}", "--kinds", "mean_effect", "--folds", "2",
+        "--split-half", "--out", str(out),
+    ]
+    assert main() == 0
+    stored = json.loads(out.read_text())
+    raw, full = stored["split_half"], stored["split_half_full_depth"]
+    assert full > raw
+    assert full == pytest.approx(2 * raw / (1 + raw))
+    printed = capsys.readouterr().out
+    assert "between halves" in printed and "full depth" in printed

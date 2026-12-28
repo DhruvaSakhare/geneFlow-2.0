@@ -236,9 +236,15 @@ def main() -> int:
             if np.std(first[i]) > 0 and np.std(second[i]) > 0
         ]
         ceiling = float(np.mean(per_gene))
+        # Spearman-Brown. The halves each hold half the cells, while the arms predict the effect
+        # built from all of them, so the raw figure understates the reproducibility the arms are
+        # actually measured against -- on K562 essential an arm came in ABOVE the raw ceiling, which
+        # reads as impossible until you notice which quantity it is. Both are printed, because the
+        # raw one is what every earlier run of this project reported.
+        corrected = float(2 * ceiling / (1 + ceiling)) if ceiling > -1 else float("nan")
         print(
             f"\nsplit-half ceiling on {len(per_gene)} of {len(rows)} held-out perturbations: "
-            f"{ceiling:.4f}"
+            f"{ceiling:.4f} between halves, {corrected:.4f} at full depth (Spearman-Brown)"
         )
         if n_cells is not None:
             behind = n_cells[usable]
@@ -252,6 +258,7 @@ def main() -> int:
                     {
                         "effects": str(args.effects),
                         "split_half": ceiling,
+                        "split_half_full_depth": corrected,
                         "n_scored": len(per_gene),
                         "median_cells": (
                             int(np.median(n_cells[usable])) if n_cells is not None else None

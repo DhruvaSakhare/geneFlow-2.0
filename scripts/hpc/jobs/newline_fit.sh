@@ -10,6 +10,10 @@
 # quantity as over 236, so leaving each line at its own count would put two different measurements
 # in one column.
 set -e
+# `bsub < file` runs the job from a copy LSF makes, so $0 is not in jobs/ and the guard has
+# to be found by CODE instead.
+GUARD="${CODE:-/work3/s225191/geneflow2/code}/scripts/hpc/jobs/cpu_only.sh"
+if [ -f "$GUARD" ]; then . "$GUARD"; else echo "cpu_only.sh not found at $GUARD" >&2; exit 4; fi
 export PYTHONUNBUFFERED=1
 : "${LINE:?set LINE}"
 : "${EFFECTS:?set EFFECTS}"

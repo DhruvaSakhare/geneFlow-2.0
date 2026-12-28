@@ -14,6 +14,10 @@
 # KOLF2.1J every arm is inside noise of the floor and the ceiling is 0.015, which says the
 # measurement resolves nothing, while the same arms on H1 sit against a ceiling of 0.70.
 set -e
+# `bsub < file` runs the job from a copy LSF makes, so $0 is not in jobs/ and the guard has
+# to be found by CODE instead.
+GUARD="${CODE:-/work3/s225191/geneflow2/code}/scripts/hpc/jobs/cpu_only.sh"
+if [ -f "$GUARD" ]; then . "$GUARD"; else echo "cpu_only.sh not found at $GUARD" >&2; exit 4; fi
 export PYTHONUNBUFFERED=1
 CODE="${CODE:-/work3/s225191/geneflow2/code}"
 cd "$CODE"

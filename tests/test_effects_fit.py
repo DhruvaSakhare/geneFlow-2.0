@@ -53,7 +53,8 @@ def test_it_scores_a_prebuilt_file_end_to_end(tmp_path: Path) -> None:
     np.savez_compressed(
         layer_path,
         genes=np.asarray(targets),
-        features=rng.normal(size=(30, 6)).astype(np.float32),
+        emb=rng.normal(size=(30, 6)).astype(np.float32),
+        have=np.ones(30, dtype=bool),
     )
     held = tmp_path / "held.json"
     held.write_text(json.dumps(targets[:8]))
@@ -89,7 +90,10 @@ def test_min_cells_narrows_the_set_rather_than_rebuilding(tmp_path: Path) -> Non
     )
     layer_path = tmp_path / "l.npz"
     np.savez_compressed(
-        layer_path, genes=np.asarray(targets), features=np.zeros((6, 3), np.float32)
+        layer_path,
+        genes=np.asarray(targets),
+        emb=np.zeros((6, 3), np.float32),
+        have=np.ones(6, dtype=bool),
     )
     held = tmp_path / "h.json"
     held.write_text(json.dumps(["T4", "T5"]))
@@ -192,3 +196,30 @@ def test_split_half_needs_a_file_built_with_halves(tmp_path: Path) -> None:
     )
     assert result.returncode != 0
     assert "rebuild it with --halves" in result.stdout + result.stderr
+
+
+def test_a_layer_without_the_have_mask_is_refused(tmp_path: Path) -> None:
+    """A row the mask excludes is a placeholder; feeding it in looks like a measured feature."""
+    targets = ["T0", "T1", "T2"]
+    effects_path = tmp_path / "e.npz"
+    np.savez_compressed(
+        effects_path,
+        effects=np.zeros((3, 2), np.float32),
+        targets=np.asarray(targets),
+        genes=np.asarray(["G0", "G1"]),
+        n_cells=np.full(3, 100),
+    )
+    bad = tmp_path / "bad.npz"
+    np.savez_compressed(bad, genes=np.asarray(targets), emb=np.zeros((3, 4), np.float32))
+    held = tmp_path / "h.json"
+    held.write_text(json.dumps(["T2"]))
+
+    result = subprocess.run(
+        [
+            sys.executable, "scripts/run_effects_fit.py", str(effects_path),
+            "--target-genes", str(held), "--layers", f"bad={bad}", "--kinds", "mean_effect",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode != 0
+    assert "have" in result.stdout + result.stderr

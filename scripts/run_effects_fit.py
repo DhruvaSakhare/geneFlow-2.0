@@ -204,12 +204,35 @@ def main() -> int:
 
     layers: dict[str, dict[str, np.ndarray]] = {}
     for item in args.layers:
+        if "=" not in item:
+            raise SystemExit(f"--layers takes NAME=PATH, got {item!r}")
         name, _, path = item.partition("=")
+        # The same keys the grid reads: emb, genes, and the have mask. The mask is not optional --
+        # a row where have is False carries a placeholder, and including it would hand the arms a
+        # vector of zeros as though the gene had a measured feature. I guessed "features" and
+        # "embeddings" first and the run died on the KeyError, which was the cheap outcome.
         with np.load(path, allow_pickle=False) as stored:
-            layer_genes = [str(g) for g in stored["genes"]]
-            vectors = stored["features"] if "features" in stored.files else stored["embeddings"]
-        layers[name] = dict(zip(layer_genes, vectors, strict=True))
-        logger.info("layer %s: %d genes x %d dims", name, len(layer_genes), vectors.shape[1])
+            missing = [k for k in ("emb", "genes", "have") if k not in stored.files]
+            if missing:
+                raise SystemExit(
+                    f"{path} is missing {missing}; it holds {stored.files}. A layer file carries "
+                    "emb, genes and have."
+                )
+            vectors = stored["emb"]
+            layers[name] = {
+                str(gene): vectors[row]
+                for row, (gene, ok) in enumerate(
+                    zip(stored["genes"], stored["have"], strict=True)
+                )
+                if ok
+            }
+        logger.info(
+            "layer %s: %d genes with features of %d rows, %d dims",
+            name,
+            len(layers[name]),
+            len(vectors),
+            vectors.shape[1],
+        )
 
     results: dict[str, dict] = {}
     for name, features in layers.items():

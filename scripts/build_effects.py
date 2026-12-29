@@ -330,6 +330,13 @@ def main() -> int:
         "what makes H1 the one line that resolves anything.",
     )
     parser.add_argument(
+        "--sums-dtype",
+        choices=("float64", "float32"),
+        default="float64",
+        help="the accumulator for group sums. float32 halves the memory, which is what makes a "
+        "genome-wide screen fit, at a relative error far below the effect's own sampling noise.",
+    )
+    parser.add_argument(
         "--seed",
         type=int,
         default=0,
@@ -611,7 +618,22 @@ def main() -> int:
         else:
             fine_of_padded = False
 
-        sums = np.zeros((n_fine, len(columns)), dtype=np.float64)
+        # float32 halves the biggest allocation this script makes, which is what decides whether a
+        # genome-wide screen fits at all: K562 genome-wide has 1,241,236 (target, batch) groups over
+        # 8,248 genes, so the fine sums with halves are 246 GB at float64 and 123 GB at float32. The
+        # values summed are library-normalised expression and float32 carries ~7 significant digits,
+        # so the error over a few thousand cells is far below the sampling noise in the effect --
+        # but
+        # it is NOT the default, because every effects file already built used float64 and a dtype
+        # change must not quietly move numbers that are already reported.
+        sums = np.zeros((n_fine, len(columns)), dtype=np.dtype(args.sums_dtype))
+        logger.info(
+            "%d fine groups x %d genes at %s: %.1f GB of sums",
+            n_fine,
+            len(columns),
+            args.sums_dtype,
+            n_fine * len(columns) * np.dtype(args.sums_dtype).itemsize / 1e9,
+        )
         offset = 0
         for path, handle, n_rows in zip(args.h5ad, handles, row_counts, strict=True):
             _accumulate(

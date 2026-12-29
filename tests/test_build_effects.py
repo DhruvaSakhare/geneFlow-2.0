@@ -750,3 +750,37 @@ def test_thinning_changes_the_effects_and_not_the_target_list(tmp_path: Path) ->
     assert full["effects"].shape == thin["effects"].shape
     # The same cells, read shallower: the effects must move.
     assert not np.allclose(full["effects"], thin["effects"])
+
+
+def test_float32_sums_agree_with_float64(tmp_path: Path) -> None:
+    """The cheaper accumulator must not move the effects it exists only to fit in memory.
+
+    K562 genome-wide has 1.24 million (target, batch) groups over 8,248 genes, so the fine sums are
+    246 GB at float64 and 123 GB at float32 -- the dtype is what decides whether that screen can be
+    built at all. It is only worth having if the numbers agree.
+    """
+    rng = np.random.default_rng(3)
+    genes = [f"G{i}" for i in range(8)]
+    panel = ["G1", "G3", "G5", "G7"]
+    targets = ["non-targeting"] * 20 + ["AAA"] * 20 + ["BBB"] * 20
+    batches = [f"ch{i % 3}" for i in range(len(targets))]
+    counts = rng.poisson(6.0, (len(targets), len(genes))).astype(np.float32)
+
+    h5 = tmp_path / "f.h5ad"
+    _write_h5ad(h5, counts, targets, batches, genes)
+    panel_path = tmp_path / "panel.json"
+    panel_path.write_text(json.dumps(panel))
+
+    stored = {}
+    for dtype in ("float64", "float32"):
+        out = tmp_path / f"{dtype}.npz"
+        result = _run(h5, panel_path, out, "--batch-col", "channel", "--sums-dtype", dtype)
+        assert result.returncode == 0, result.stderr
+        with np.load(out, allow_pickle=False) as handle:
+            stored[dtype] = (
+                [str(t) for t in handle["targets"]],
+                np.asarray(handle["effects"], dtype=np.float64),
+            )
+
+    assert stored["float64"][0] == stored["float32"][0]
+    np.testing.assert_allclose(stored["float32"][1], stored["float64"][1], rtol=1e-5, atol=1e-6)

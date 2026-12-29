@@ -37,6 +37,7 @@ from geneflow.baselines.factory import (
     build_baseline,
     build_predictor,
 )
+from geneflow.baselines.mean_effect import MeanEffectBaseline
 from geneflow.baselines.neighbour import (
     SIMILARITY_SOURCES,
     GeneSimilarity,
@@ -47,6 +48,7 @@ from geneflow.baselines.neighbour import (
 __all__ = [
     "BilinearPredictor",
     "ControlMeanBaseline",
+    "MeanEffectBaseline",
     "solve_bilinear",
     "AdditiveEffectBaseline",
     "LinearEffectBaseline",

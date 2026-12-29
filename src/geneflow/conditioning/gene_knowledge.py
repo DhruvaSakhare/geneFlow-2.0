@@ -312,6 +312,10 @@ class GOTerms(ConditioningSource):
         obo: Path to ``go-basic.obo``.
         annotations: Path to the human GAF annotation file.
         namespaces: Which ontologies to use.
+        max_fraction: Drop terms annotating more than this fraction of genes. Note this is a
+            *fraction*, so on a small gene set every term exceeds it and nothing survives; that is
+            correct on the real ontology, where the root terms annotate nearly everything, but it
+            means small fixtures must raise it.
         min_genes: Drop terms annotating fewer genes than this, which removes the long tail of
             terms that would otherwise each identify a single gene.
         dim: Width after dimensionality reduction; ``None`` keeps the raw multi-hot vector.
@@ -326,21 +330,220 @@ class GOTerms(ConditioningSource):
         annotations: str | Path | None = None,
         namespaces: tuple[str, ...] = ("biological_process", "molecular_function"),
         min_genes: int = 10,
+        max_fraction: float = 0.5,
         dim: int | None = 64,
     ) -> None:
         self.obo = Path(obo) if obo else None
         self.annotations = Path(annotations) if annotations else None
         self.namespaces = namespaces
         self.min_genes = min_genes
+        self.max_fraction = max_fraction
         self.dim = dim or 0
         self._vectors: dict[str, np.ndarray] = {}
 
+    #: GAF columns actually read, by index. The file has 17 tab-separated columns and no header.
+    _GAF_SYMBOL = 2
+    _GAF_QUALIFIER = 3
+    _GAF_TERM = 4
+    _GAF_EVIDENCE = 6
+    _GAF_ASPECT = 8
+
+    #: GAF aspect letters to ontology names, so `namespaces` can be given in readable form.
+    _ASPECTS = {"P": "biological_process", "F": "molecular_function", "C": "cellular_component"}
+
     def fit(self) -> GOTerms:
-        """Parse the ontology, propagate annotations up the DAG, filter and reduce."""
-        raise NotImplementedError
+        """Parse the ontology, propagate annotations up the DAG, filter and reduce.
+
+        Propagation is the part that matters and the part that is easy to skip. GO is a DAG with
+        the *true path rule*: a gene annotated to "mitochondrial translation" is thereby annotated
+        to "translation" and to "cellular process". Without propagating, two genes in the same
+        process share no term unless a curator happened to annotate them at the same depth, and the
+        layer measures annotation style rather than biology.
+
+        Raises:
+            FileNotFoundError: If either file is missing. They are downloadable but large, and a
+                silently empty layer would score as "GO does not help".
+            ValueError: If no term survives filtering.
+        """
+        if self.obo is None or self.annotations is None:
+            raise ValueError(
+                "GOTerms needs both obo= and annotations=; set conditioning.sources.go. Without "
+                "them this layer would embed nothing and the ablation would read that as GO "
+                "carrying no signal."
+            )
+        for path in (self.obo, self.annotations):
+            if not path.exists():
+                raise FileNotFoundError(
+                    f"{path} is not on this machine. go-basic.obo and goa_human.gaf.gz come from "
+                    "current.geneontology.org; they are not in the repository because they are "
+                    "tens of megabytes and versioned by date."
+                )
+
+        parents, namespace_of = self._read_obo(self.obo)
+        direct = self._read_gaf(self.annotations)
+
+        # Propagate each gene's terms to every ancestor. Memoised per term, because the ontology
+        # has ~40k terms and many genes share leaves; without it this is the slow step.
+        ancestry: dict[str, set[str]] = {}
+
+        def ancestors(term: str) -> set[str]:
+            if term in ancestry:
+                return ancestry[term]
+            ancestry[term] = set()  # guards against a cycle in a malformed ontology
+            out = {term}
+            for parent in parents.get(term, ()):  # noqa: SIM118
+                out |= ancestors(parent)
+            ancestry[term] = out
+            return out
+
+        wanted = set(self.namespaces)
+        per_gene: dict[str, set[str]] = {}
+        for gene, terms in direct.items():
+            closure: set[str] = set()
+            for term in terms:
+                closure |= ancestors(term)
+            closure = {t for t in closure if namespace_of.get(t) in wanted}
+            if closure:
+                per_gene[gene] = closure
+
+        counts: dict[str, int] = {}
+        for terms in per_gene.values():
+            for term in terms:
+                counts[term] = counts.get(term, 0) + 1
+
+        # Both ends are dropped. Rare terms each identify a handful of genes, so they act as gene
+        # identifiers rather than descriptions; universal terms ("biological_process" itself,
+        # annotating nearly everything) carry no information and dominate the leading components.
+        ceiling = self.max_fraction * len(per_gene)
+        kept = sorted(t for t, n in counts.items() if self.min_genes <= n <= ceiling)
+        if not kept:
+            raise ValueError(
+                f"no GO term annotates between {self.min_genes} and {int(ceiling)} genes; "
+                "min_genes is too high or the namespaces exclude everything"
+            )
+        logger.info(
+            "go: %d genes, %d terms after propagation, %d kept (annotating %d-%d genes)",
+            len(per_gene),
+            len(counts),
+            len(kept),
+            self.min_genes,
+            int(ceiling),
+        )
+
+        index = {term: i for i, term in enumerate(kept)}
+        genes = sorted(per_gene)
+        multi_hot = np.zeros((len(genes), len(kept)), dtype=np.float32)
+        for row, gene in enumerate(genes):
+            for term in per_gene[gene]:
+                position = index.get(term)
+                if position is not None:
+                    multi_hot[row, position] = 1.0
+
+        if self.dim and self.dim < multi_hot.shape[1]:
+            from sklearn.decomposition import TruncatedSVD
+
+            # TruncatedSVD rather than PCA: the matrix is sparse and binary, and centring it would
+            # destroy that sparsity for no gain in what the components mean.
+            reducer = TruncatedSVD(n_components=self.dim, random_state=0)
+            vectors = reducer.fit_transform(multi_hot).astype(np.float32)
+            logger.info(
+                "go: reduced %d terms to %d components, keeping %.1f%% of the variance",
+                multi_hot.shape[1],
+                self.dim,
+                100 * float(reducer.explained_variance_ratio_.sum()),
+            )
+        else:
+            vectors = multi_hot
+
+        self._vectors = {gene: vectors[row] for row, gene in enumerate(genes)}
+        self._loaded = True
+        return self
+
+    def _read_obo(self, path: Path) -> tuple[dict[str, list[str]], dict[str, str]]:
+        """``{term: [parent, ...]}`` and ``{term: namespace}`` from go-basic.obo.
+
+        Reads ``is_a`` and ``part_of``, which are the two relations the true path rule applies to
+        in the basic ontology, and skips obsolete terms: a gene annotated to an obsolete term
+        should not inherit a branch that no longer exists.
+        """
+        parents: dict[str, list[str]] = {}
+        namespace_of: dict[str, str] = {}
+        term = None
+        obsolete = False
+        with path.open() as handle:
+            for raw in handle:
+                line = raw.strip()
+                if line == "[Term]":
+                    term, obsolete = None, False
+                    continue
+                if line.startswith("[") and line != "[Term]":
+                    term = None  # a [Typedef] stanza, not a term
+                    continue
+                if term is None and line.startswith("id: GO:"):
+                    term = line[4:].strip()
+                    parents.setdefault(term, [])
+                    continue
+                if term is None:
+                    continue
+                if line == "is_obsolete: true":
+                    obsolete = True
+                    parents.pop(term, None)
+                    namespace_of.pop(term, None)
+                    continue
+                if obsolete:
+                    continue
+                if line.startswith("namespace: "):
+                    namespace_of[term] = line[len("namespace: ") :].strip()
+                elif line.startswith("is_a: GO:"):
+                    parents[term].append(line[len("is_a: ") :].split("!")[0].strip())
+                elif line.startswith("relationship: part_of GO:"):
+                    rest = line[len("relationship: part_of ") :]
+                    parents[term].append(rest.split("!")[0].strip())
+        return parents, namespace_of
+
+    def _read_gaf(self, path: Path) -> dict[str, set[str]]:
+        """``{gene_symbol: {term, ...}}`` from a GAF file, gzipped or not.
+
+        NOT-qualified annotations are skipped: those record that a gene is specifically *not* in a
+        process, so counting them as membership inverts exactly the curation that was most
+        careful.
+        """
+        direct: dict[str, set[str]] = {}
+        skipped_not = 0
+        # The same opener the STRING loader uses, rather than a second copy of the same
+        # two-line guess about whether a file is gzipped.
+        from geneflow.conditioning.graph import _open_maybe_gzip
+
+        with _open_maybe_gzip(path) as handle:
+            for raw in handle:
+                if raw.startswith("!"):
+                    continue
+                fields = raw.rstrip("\n").split("\t")
+                if len(fields) <= self._GAF_ASPECT:
+                    continue
+                if "NOT" in fields[self._GAF_QUALIFIER].split("|"):
+                    skipped_not += 1
+                    continue
+                if self._ASPECTS.get(fields[self._GAF_ASPECT]) not in self.namespaces:
+                    continue
+                symbol = fields[self._GAF_SYMBOL].strip()
+                term = fields[self._GAF_TERM].strip()
+                if symbol and term.startswith("GO:"):
+                    direct.setdefault(symbol, set()).add(term)
+        logger.info(
+            "go: %d genes directly annotated, %d NOT-qualified annotations skipped",
+            len(direct),
+            skipped_not,
+        )
+        return direct
 
     def embed(self, keys: list[str]) -> np.ndarray:
-        raise NotImplementedError
+        """Vectors for ``keys``, zero where a gene has no annotation in these namespaces."""
+        if not self._vectors:
+            raise RuntimeError("GOTerms was not fitted; call fit() first")
+        width = len(next(iter(self._vectors.values())))
+        zero = np.zeros(width, dtype=np.float32)
+        return np.stack([self._vectors.get(key, zero) for key in keys])
 
     def covers(self, keys: list[str]) -> np.ndarray:
         return np.array([key in self._vectors for key in keys], dtype=bool)

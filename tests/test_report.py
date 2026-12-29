@@ -93,7 +93,8 @@ def test_scoring_a_perfect_prediction() -> None:
     }
     scores = score_context(observed, observed, control, feature_names=FEATURES, top_k=4)
     assert scores["delta_pearson"] == pytest.approx(1.0)
-    assert scores["discrimination"] == pytest.approx(0.0)
+    # Higher-is-better: a perfect prediction ranks the correct gene first, so 1, not 0.
+    assert scores["pert_discrimination"] == pytest.approx(1.0)
     assert scores["n_perturbations"] == len(GENES)
 
 
@@ -105,7 +106,8 @@ def test_scoring_a_control_copying_prediction_is_not_rewarded() -> None:
     copied = {gene: control for gene in observed}
     scores = score_context(copied, observed, control, feature_names=FEATURES, top_k=4)
     assert np.isnan(scores["delta_pearson"])
-    assert scores["discrimination"] == pytest.approx(0.5, abs=0.3)
+    # Chance is 0.5 in either convention, the rank being symmetric about it.
+    assert scores["pert_discrimination"] == pytest.approx(0.5, abs=0.3)
 
 
 def test_a_resampled_control_scores_near_zero_not_high() -> None:
@@ -133,7 +135,11 @@ def test_the_additive_baseline_beats_the_control_mean_on_a_shared_effect() -> No
     assert set(results) == {"control_mean", "additive"}
     assert results["additive"]["delta_pearson"] > 0.8
     assert np.isnan(results["control_mean"]["delta_pearson"])
-    assert results["additive"]["wasserstein"] < results["control_mean"]["wasserstein"]
+    # Note the direction: a similarity, so the better arm scores HIGHER.
+    assert (
+        results["additive"]["wasserstein_similarity"]
+        > results["control_mean"]["wasserstein_similarity"]
+    )
 
 
 def test_a_baseline_needing_an_external_asset_is_skipped_not_fatal() -> None:

@@ -236,6 +236,71 @@ def perturbation_discrimination(
     return float(np.mean(ranks))
 
 
+#: Metric keys from before every metric was oriented higher-is-better. A results file carrying one
+#: of these holds numbers in the opposite convention, so it is refused rather than read: a stored
+#: 0.477 silently becoming 0.523 is the same failure as a basis reused across a changed gene axis.
+SUPERSEDED_METRIC_KEYS = {
+    "discrimination": "pert_discrimination",
+    "wasserstein": "wasserstein_similarity",
+}
+
+
+def perturbation_discrimination_score(
+    predicted: dict[str, np.ndarray],
+    observed: dict[str, np.ndarray],
+    metric: str = "manhattan",
+) -> float:
+    """:func:`perturbation_discrimination`, oriented so that higher is better.
+
+    ``1 - rank``. Chance stays at 0.5, because the rank it is built from is symmetric about 0.5;
+    1 means the correct gene ranks first every time, and 0 means it ranks last every time.
+
+    This is a separate name rather than a changed sign under the old one on purpose. Numbers in
+    the old convention are already written into result files and quoted in text, and the two
+    conventions are indistinguishable by inspection: 0.477 and 0.523 are both plausible
+    discriminations. Renaming makes a stale file fail loudly instead of reading as current.
+
+    The Virtual Cell Challenge reports its own discrimination higher-is-better too, so this is
+    also the orientation that can sit beside a published number without inverting one of them.
+    """
+    return 1.0 - perturbation_discrimination(predicted, observed, metric=metric)
+
+
+def wasserstein_similarity(distance: float) -> float:
+    """A sliced-Wasserstein distance as a higher-is-better similarity: ``1 / (1 + d)``.
+
+    Bounded in (0, 1], 1 meaning the two populations coincide. The transform is monotone, so it
+    preserves every ranking the distance gives, but it is NOT linear: a gap between two large
+    similarities corresponds to a smaller gap in distance than the same gap between two small
+    ones. It is invertible -- ``d = 1 / s - 1`` -- so nothing is lost by reporting only this;
+    where the distance in its own units is wanted, recover it or call
+    :func:`population_wasserstein` directly.
+    """
+    if distance < 0:
+        raise ValueError(f"a distance cannot be negative, got {distance}")
+    return 1.0 / (1.0 + distance)
+
+
+def check_metric_convention(scores: dict[str, float], source: str = "scores") -> None:
+    """Raise if ``scores`` carries keys from the lower-is-better era.
+
+    Args:
+        scores: A metrics mapping, e.g. one loaded from a results JSON.
+        source: What to name in the error, usually the file path.
+
+    Raises:
+        ValueError: If any superseded key is present.
+    """
+    stale = sorted(set(scores) & set(SUPERSEDED_METRIC_KEYS))
+    if stale:
+        renames = ", ".join(f"{key} -> {SUPERSEDED_METRIC_KEYS[key]}" for key in stale)
+        raise ValueError(
+            f"{source} carries metric keys from before every metric was oriented "
+            f"higher-is-better ({renames}). Its numbers are in the opposite convention and must "
+            "be recomputed, not reinterpreted: the two conventions look identical in a table."
+        )
+
+
 def score_populations(
     predicted: np.ndarray,
     observed: np.ndarray,
@@ -250,8 +315,14 @@ def score_populations(
     perturbations in the context, so it is computed once per context from
     :func:`perturbation_discrimination`, not once per perturbation.
     """
+    distance = population_wasserstein(predicted, observed, seed=seed)
     scores = {
-        "wasserstein": population_wasserstein(predicted, observed, seed=seed),
+        # The similarity only. Every reported metric is higher-is-better without exception, and
+        # the distance is not lost by leaving it out: 1/(1+d) is invertible, so d = 1/s - 1
+        # recovers it exactly. Reporting both would put one lower-is-better column back in every
+        # table, which is the thing this convention exists to remove. Call
+        # `population_wasserstein` directly where the distance in its own units is wanted.
+        "wasserstein_similarity": wasserstein_similarity(distance),
         "delta_pearson": delta_correlation(predicted, observed, control),
         "delta_spearman": delta_correlation(predicted, observed, control, method="spearman"),
     }

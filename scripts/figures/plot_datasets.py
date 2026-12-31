@@ -225,6 +225,14 @@ def load_summaries(data: Path) -> dict:
     return {k: dict(np.load(data / f"{k}_summary.npz")) for k in KEYS}
 
 
+def available(data: Path, suffix: str) -> list[str]:
+    """The lines whose files are in hand, so a figure can be drawn before every job finishes."""
+    missing = [k for k in KEYS if not (data / f"{k}_{suffix}.npz").exists()]
+    if missing:
+        print(f"no {suffix} yet for {', '.join(missing)}", flush=True)
+    return [k for k in KEYS if k not in missing]
+
+
 def screen_size(summary, out: Path) -> None:
     fig, axes = layout(9.6, 4.6, 2, 1, 3, bottom=0.4, sharey=True,
                        gridspec_kw={"width_ratios": [1, 1.25, 1.25]})
@@ -236,7 +244,9 @@ def screen_size(summary, out: Path) -> None:
         axes[0].annotate(f"{value:,}", (value, y), (4, 0), textcoords="offset points",
                          va="center", fontsize=8)
     axes[0].set(title="Genes perturbed", xlim=(0, max(n) * 1.25))
-    axes[0].xaxis.set_major_formatter(FuncFormatter(compact))
+    # One style for the whole axis: this one reaches 18K, so every tick is compact.
+    thousands = FuncFormatter(lambda v, _=None: f"{v / 1e3:g}K" if v else "0")
+    axes[0].xaxis.set_major_formatter(thousands)
     spans(axes[1], [summary[k]["cells"][p] for k, p in zip(KEYS, perturbed, strict=True)], colours)
     axes[1].set_title("Cells per perturbation")
     spans(axes[2], [summary[k]["batches"][p] for k, p in zip(KEYS, perturbed, strict=True)],
@@ -266,6 +276,7 @@ def depth(summary, out: Path) -> None:
     axes[0].set_title("Total counts per cell")
     spans(axes[1], [summary[k]["detected_q"] for k in KEYS], colours)
     axes[1].set_title("Genes detected per cell")
+    axes[1].set_xticks([1e3, 2e3, 5e3, 1e4], ["1,000", "2,000", "5,000", "10K"])
     row_labels(axes[0], KEYS)
     for y, k in enumerate(KEYS):
         axes[1].annotate(f"of {summary[k]['n_axis']:,}", (1.0, y),
@@ -395,8 +406,9 @@ def screen_design(data: Path, runs: Path | None, out: Path) -> None:
 def drivers(data: Path, out: Path) -> None:
     columns = [("share_umi", "Counts\nper cell"), ("share_cycle", "Cell\ncycle"),
                ("share_batch", "Batch"), ("share_perturbed", "Perturbed\nor control")]
-    files = {k: np.load(data / f"{k}_umap.npz") for k in KEYS}
-    share = np.array([[float(files[k][c]) for c, _ in columns] for k in KEYS])
+    keys = available(data, "umap")
+    files = {k: np.load(data / f"{k}_umap.npz") for k in keys}
+    share = np.array([[float(files[k][c]) for c, _ in columns] for k in keys])
     fig, axes = layout(9.6, 4.6, 2, 1, 2, gridspec_kw={"width_ratios": [1.1, 1]}, sharey=True)
     axes[0].imshow(share, cmap=SEQUENTIAL, vmin=0, vmax=max(0.3, share.max()), aspect="auto")
     for (i, j), v in np.ndenumerate(share):
@@ -405,7 +417,7 @@ def drivers(data: Path, out: Path) -> None:
     axes[0].set_xticks(range(len(columns)), [c for _, c in columns], color=INK)
     axes[0].spines[:].set_visible(False)
     axes[0].set_title("Share of variation explained")
-    for y, k in enumerate(KEYS):
+    for y, k in enumerate(keys):
         values = files[k]["mixing_batch"]
         axes[1].plot(np.nanmean(values), y, "o", color=BLUE, ms=9, mec="white", mew=1.5)
         axes[1].annotate(f"{np.nanmean(values):.1f}", (np.nanmean(values), y), (8, 0),
@@ -418,7 +430,7 @@ def drivers(data: Path, out: Path) -> None:
     axes[1].axvline(1, color=MUTED, lw=1.2, ls=(0, (6, 4)))
     axes[1].set_xlim(left=0)
     axes[1].set_title("Neighbours from own batch, x chance")
-    row_labels(axes[0], KEYS)
+    row_labels(axes[0], keys)
     axes[0].grid(False)
     save(fig, out, "variation_drivers", "What separates cells within a line",
          "Left: share of variance across the first 50 principal components; the columns overlap, "

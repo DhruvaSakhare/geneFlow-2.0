@@ -444,7 +444,7 @@ def main() -> int:
     seeded = len(keep) <= 400_000
     reducer = UMAP(n_neighbors=15, min_dist=0.3,
                    random_state=args.seed if seeded else None,
-                   n_jobs=1 if seeded else -1, verbose=True)
+                   n_jobs=1 if seeded else -1, verbose=False)
     picture = reducer.fit_transform(inner)
     say(f"umap done on {len(keep):,} cells (seeded={seeded})")
 

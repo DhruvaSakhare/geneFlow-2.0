@@ -63,7 +63,7 @@ def wrap(note: str, width: float) -> str:
     """The caption, folded to the figure's width. Explicit breaks in it are kept."""
     import textwrap
 
-    per_line = int(width * 19.5)
+    per_line = int(width * 16.5)
     return "\n".join(line for part in note.split("\n")
                      for line in textwrap.wrap(part, per_line) or [""])
 
@@ -143,12 +143,16 @@ def _groups(ax, xy, member, colours, names, title, size) -> None:
 
 
 def _least_mixed(labels, core, mixing, minimum=40):
-    """The three groups whose cells sit most among their own, as (names, masks, scores)."""
+    """The three groups whose cells sit most among their own, as (names, masks, scores, sizes).
+
+    A small group scores high on little evidence -- 200 cells that keep to themselves beat 50,000
+    that mostly do -- so the group's size is carried out with its score and ends up on the legend.
+    """
     names, sizes = np.unique(labels[core], return_counts=True)
-    names = names[sizes >= minimum]
+    names, sizes = names[sizes >= minimum], sizes[sizes >= minimum]
     score = np.array([np.nanmean(mixing[labels[core] == n]) for n in names])
     top = np.argsort(-score)[:3]
-    return names[top], [labels == names[i] for i in top], score[top]
+    return names[top], [labels == names[i] for i in top], score[top], sizes[top]
 
 
 def colourbar(ax, dots):
@@ -178,8 +182,10 @@ def umap_figure(key: str, data: Path, out: Path) -> None:
             f"EVERY cell: {len(xy):,} of them, {(~control).sum():,} perturbed and "
             f"{control.sum():,} non-targeting controls. Counts per 10,000, log1p, 2,000 variable "
             "genes, 50 principal components, 15 neighbours. The genes, the components and the "
-            f"cell-cycle reference set are fixed on a sample of {int(z['basis_cells']):,} cells "
-            "and\napplied to all of them. No batch correction."
+            "cell-cycle reference set come from "
+            + ("all of them" if int(z["basis_cells"]) >= len(xy)
+               else f"a sample of {int(z['basis_cells']):,} and are applied to all of them")
+            + ". No batch correction."
             + ("" if bool(z["seeded"]) else " Too large to embed with a fixed seed, so this "
                "layout is one of many the same data would give.")
         )
@@ -204,10 +210,12 @@ def umap_figure(key: str, data: Path, out: Path) -> None:
             _groups(axis, xy, [labels == n for n in names], [BLUE, ORANGE, AQUA][:total],
                     [str(n).title() for n in names], f"Batch (all {total})", size)
             return
-        names, masks, score = _least_mixed(labels, core, mixing)
+        names, masks, score, sizes = _least_mixed(labels, core, mixing)
         names = [f"{noun.lower()} {n}" if n.isdigit() else n for n in names]
         _groups(axis, xy, masks, [BLUE, ORANGE, AQUA],
-                [f"{n}: {v:.1f}x chance" for n, v in zip(names, score, strict=True)],
+                [f"{n} ({compact(c)} cells): {v:.0f}x chance" if v >= 10
+                 else f"{n} ({compact(c)} cells): {v:.1f}x chance"
+                 for n, v, c in zip(names, score, sizes, strict=True)],
                 f"{noun}: the 3 least mixed of {total}", size)
 
     batches(ax[0], labels_of(z, "batch"), z["mixing_batch"], "Batch")

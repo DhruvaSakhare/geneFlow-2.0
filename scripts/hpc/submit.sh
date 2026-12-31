@@ -118,6 +118,21 @@ render() {
         while ((getline line < f) > 0) print line; done = 1 } END { exit !done }' "$template"
 }
 
+# REFUSE A GPU QUEUE BEFORE THE JOB IS EVEN SUBMITTED. The in-script guard catches this on the
+# exec host, which still costs a dispatch to a GPU node; catching it here costs nothing. A script
+# that wants an accelerator says so with `# geneflow-queue: gpu`. --queue is the only way to
+# override the #BSUB line, so it is the only path that needs the check.
+case "$queue" in
+    gpu*|*a100*|*v100*|*h100*|*a10*|*a40*|*l40*)
+        if ! grep -q '^# geneflow-queue: gpu' "$template"; then
+            echo "$template does not declare '# geneflow-queue: gpu', so --queue $queue would" >&2
+            echo "hold an accelerator it never uses. Submit it to milan or hpc, or add the" >&2
+            echo "declaration if the job really does open a CUDA context." >&2
+            exit 2
+        fi
+        ;;
+esac
+
 set --
 [ -z "$name" ]  || set -- "$@" -J "$name"
 [ -z "$queue" ] || set -- "$@" -q "$queue"

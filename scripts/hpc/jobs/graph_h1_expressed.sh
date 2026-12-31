@@ -34,11 +34,13 @@
 set -eu
 export PYTHONUNBUFFERED=1
 
-# REFUSE A GPU QUEUE. Every arm in this script is CPU work -- closed-form ridge, numpy random walks,
-# a small torch model over a sparse graph -- and none of it opens a CUDA context. A job of this
-# project sitting on a GPU node without using the GPU drew a support ticket from DTU on 28 Dec
-# (#43595), so the queue is checked here rather than trusted to the #BSUB line above: a resubmission
-# with `bsub -q gpuv100 <` would otherwise silently occupy an accelerator it never touches.
+# REFUSE A GPU QUEUE. Nothing in this job opens a CUDA context, so holding an accelerator here
+# denies it to someone who needs one. A job of this project sat on a V100 for 59 minutes running
+# closed-form fits on 27 Dec and drew DTU support ticket #43595, so the queue is checked here
+# rather than trusted to the #BSUB line above: a resubmission with `bsub -q gpuv100 <` would
+# otherwise silently occupy a GPU it never touches. A script that DOES want one declares
+# `# geneflow-queue: gpu` in place of this block, and tests/test_queue_guard.py asserts that every
+# script carrying a #BSUB header does one or the other.
 case "${LSB_QUEUE:-}" in
   gpu*|*a100*|*v100*|*h100*|*a10*|*a40*|*l40*)
     echo "$LSB_QUEUE is a GPU queue and nothing in this job uses a GPU. Submit it to a CPU queue"

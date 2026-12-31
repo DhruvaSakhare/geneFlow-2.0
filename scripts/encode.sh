@@ -18,6 +18,8 @@
 #BSUB -e logs/encode_%J.err
 #BSUB -N
 
+# geneflow-queue: gpu -- this job trains or encodes on an accelerator and needs one.
+
 set -eu
 
 GENEFLOW_ENV="${GENEFLOW_ENV:-/work3/$USER/geneflow2/venv}"

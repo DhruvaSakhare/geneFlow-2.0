@@ -98,9 +98,17 @@ PANEL=${PANEL:-$R/lm_h1/panel.json}
 LINKS=${LINKS:-$V/string/9606.protein.links.detailed.v12.0.txt.gz}
 INFO=${INFO:-$V/string/9606.protein.info.v12.0.txt.gz}
 CLEAN=$D/string_clean64.npz
-DETECT=$D/h1_detection.npz
-OUT=$R/graph_h1_expressed
+# OVERRIDABLE, because the thresholds this job reads were regenerated. The first run of this
+# comparison (31160530, 29 Dec) read `h1_detection.npz`, written from 10,000 of H1's 38,176 control
+# cells, and its negative finding could not be reported until the thresholds came off the full
+# control set. Both files are kept: DETECT names which one a run used and OUT keeps the two
+# answers apart, so the pair can be compared rather than one quietly replacing the other.
+DETECT=${DETECT:-$D/h1_detection.npz}
+OUT=${OUT:-$R/graph_h1_expressed}
 mkdir -p "$OUT"
+echo "--- settings"
+echo "DETECT=$DETECT"
+echo "OUT=$OUT"
 
 for F in "$EFFECTS" "$PANEL" "$LINKS" "$INFO" "$CLEAN"; do
   if [ ! -f "$F" ]; then echo "MISSING $F"; exit 1; fi
@@ -115,7 +123,8 @@ if [ -f "$DETECT" ]; then
 else
   echo "===== detection rate per gene over H1 control cells ====="
   $P scripts/expressed_genes.py --config configs/data/vcc2025_h1.yaml \
-    --context vcc2025:H1 --max-control-cells 20000 --out "$DETECT"
+    --context vcc2025:H1 --max-control-cells "${MAX_CONTROL_CELLS:-20000}" \
+    --require-min-cells "${REQUIRE_MIN_CELLS:-0}" --out "$DETECT"
 fi
 
 GRAPH="--string-links $LINKS --string-info $INFO --string-channels experimental database --string-min-score 700"

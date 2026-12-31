@@ -90,9 +90,15 @@ PANEL=${PANEL:-$R/lm_h1/panel.json}
 LINKS=${LINKS:-$V/string/9606.protein.links.detailed.v12.0.txt.gz}
 INFO=${INFO:-$V/string/9606.protein.info.v12.0.txt.gz}
 CLEAN=$D/string_clean64.npz
-DETECT=$D/h1_detection.npz
-OUT=$R/graph_h1_n2v
+# OVERRIDABLE for the same reason as in graph_h1_expressed.sh: the expressed-only node2vec
+# embedding is built from these thresholds, so which detection file was read has to be a setting
+# and has to be printed, not a path baked into the script.
+DETECT=${DETECT:-$D/h1_detection.npz}
+OUT=${OUT:-$R/graph_h1_n2v}
 mkdir -p "$OUT"
+echo "--- settings"
+echo "DETECT=$DETECT"
+echo "OUT=$OUT"
 
 for F in "$EFFECTS" "$PANEL" "$LINKS" "$INFO" "$CLEAN" "$DETECT"; do
   if [ ! -f "$F" ]; then echo "MISSING $F"; exit 1; fi
@@ -105,8 +111,12 @@ done
 # behaves like string64 then the asset is what the tree claims and the channel difference is the
 # whole story; if it does not, something else about that file matters. It is unsupervised, so the
 # walks see the graph and nothing else and there is no leak surface.
-N2V=$D/string_clean_n2v64.npz
-N2VE=$D/string_clean_n2v64_expressed.npz
+# THE EXPRESSED EMBEDDING IS DERIVED FROM $DETECT, SO ITS NAME HAS TO FOLLOW $DETECT. With a
+# fixed name, a rerun on regenerated thresholds would find the file already there, print "have",
+# and score the OLD vectors under the new run's label -- the cached-artefact version of the same
+# mistake the detection cap was.
+N2V=${N2V:-$D/string_clean_n2v64.npz}
+N2VE=${N2VE:-$D/string_clean_n2v64_expressed_$(basename "$DETECT" .npz).npz}
 if [ -f "$N2V" ]; then echo "have $N2V"; else
   echo "===== node2vec on the clean graph ====="
   $P scripts/embed_node2vec.py --links "$LINKS" --info "$INFO" \

@@ -49,6 +49,29 @@ def _context_key(dataset: str, line: str) -> str:
     return line if line.startswith(f"{dataset}:") else f"{dataset}:{line}"
 
 
+def check_cell_counts(counts: dict[str, int], minimum: int) -> str | None:
+    """The refusal message when a context used fewer control cells than the job demanded.
+
+    A capped sample reads exactly like a full one in the output file -- a detection rate is a
+    detection rate whether it came from 10,000 cells or 38,176 -- so the only place the sample
+    size can be enforced is here, against a number the caller states. `h1_detection.npz` was
+    written from 10,000 of H1's 38,176 control cells for a week, and a negative finding was
+    nearly reported on it, because nothing asked.
+    """
+    if minimum <= 0:
+        return None
+    short = {c: n for c, n in counts.items() if n < minimum}
+    if not short:
+        return None
+    return (
+        f"--require-min-cells {minimum} not met: "
+        + ", ".join(f"{c} used {n} control cells" for c, n in sorted(short.items()))
+        + ". Raise the config's read.max_control_cells for this context, or lower the requirement "
+        "deliberately; writing the file anyway would hide the sample size inside a number that "
+        "looks like a detection rate."
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True)
@@ -58,6 +81,18 @@ def main() -> int:
         help="only this context, named dataset:line. Omit to write every context in the config.",
     )
     parser.add_argument("--max-control-cells", type=int, default=20000)
+    parser.add_argument(
+        "--require-min-cells",
+        type=int,
+        default=0,
+        help=(
+            "fail unless every written context used at least this many control cells. A capped "
+            "sample reads exactly like a full one in the output file, so a job that means to use "
+            "the whole control set has to be able to say so and be refused when it does not get "
+            "it: h1_detection.npz was written from 10,000 cells of 38,176 for a week before "
+            "anyone noticed, because nothing checked."
+        ),
+    )
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
     configure_logging()
@@ -96,6 +131,10 @@ def main() -> int:
         )
     if not axis:
         raise SystemExit("the populations carry no gene names, so rates cannot be keyed by gene")
+
+    message = check_cell_counts(counts, args.require_min_cells)
+    if message:
+        raise SystemExit(message)
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)

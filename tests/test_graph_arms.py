@@ -640,3 +640,26 @@ def test_context_key_does_not_double_a_namespace_the_line_already_carries() -> N
     assert _context_key("vcc2025", "H1") == "vcc2025:H1"
     assert _context_key("vcc2025", "vcc2025:H1") == "vcc2025:H1"
     assert _context_key("replogle_pair", "K562_essential") == "replogle_pair:K562_essential"
+
+
+def test_require_min_cells_refuses_a_capped_control_sample() -> None:
+    """A detection file must be able to state how many control cells it is entitled to.
+
+    The whole expression-pruning comparison was run on thresholds taken from 10,000 of H1's
+    38,176 control cells, because `read.max_control_cells` bound at read time and nothing
+    downstream asked how many cells arrived. The rate array is the same shape and the same dtype
+    either way, so the only guard possible is the caller naming a floor and the run refusing to
+    write below it.
+    """
+    from scripts.expressed_genes import check_cell_counts
+
+    assert check_cell_counts({"vcc2025:H1": 38176}, 38000) is None
+    assert check_cell_counts({"vcc2025:H1": 10000}, 0) is None, "no floor asked, none enforced"
+
+    message = check_cell_counts({"vcc2025:H1": 10000}, 38000)
+    assert message is not None
+    assert "10000 control cells" in message
+    assert "38000" in message
+
+    both = check_cell_counts({"a:1": 10, "b:2": 99}, 50)
+    assert both is not None and "a:1 used 10" in both and "b:2" not in both

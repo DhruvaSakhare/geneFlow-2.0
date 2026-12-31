@@ -1,0 +1,265 @@
+{
+  "effects": "/work3/s225191/geneflow2/data/h1_full.npz",
+  "min_cells": 0,
+  "with_baseline": false,
+  "n_held_out": 49,
+  "median_cells": 1071,
+  "results": {
+    "string": {
+      "mean_effect": {
+        "delta_pearson": 0.21010208929943358,
+        "fold_sd": 0.0015378304728023426,
+        "n_folds": 5,
+        "penalty_mean": 0.01,
+        "penalty_per_fold": [
+          0.01,
+          0.01,
+          0.01,
+          0.01,
+          0.01
+        ],
+        "layer_independent": false
+      },
+      "bilinear": {
+        "delta_pearson": 0.28207639513072935,
+        "fold_sd": 0.003408102447824486,
+        "n_folds": 5,
+        "penalty_mean": 1.0,
+        "penalty_per_fold": [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "layer_independent": false
+      },
+      "graph_neighbour": {
+        "delta_pearson": 0.2539783314159313,
+        "fold_sd": 0.008165946343462618,
+        "n_folds": 5,
+        "penalty_mean": 2.0,
+        "penalty_per_fold": [
+          2.0,
+          2.0,
+          2.0,
+          2.0,
+          2.0
+        ],
+        "layer_independent": true
+      },
+      "linear": {
+        "delta_pearson": 0.24150968086208485,
+        "fold_sd": 0.01955362764011709,
+        "n_folds": 5,
+        "penalty_mean": 6040.0,
+        "penalty_per_fold": [
+          100.0,
+          10000.0,
+          10000.0,
+          10000.0,
+          100.0
+        ],
+        "layer_independent": false
+      },
+      "_coverage": {
+        "held_out_covered": 49,
+        "held_out_total": 49,
+        "layer_genes": 18246,
+        "dims": 64
+      }
+    },
+    "string_clean": {
+      "mean_effect": {
+        "delta_pearson": 0.21010208929943358,
+        "fold_sd": 0.0015378304728023426,
+        "n_folds": 5,
+        "penalty_mean": 0.01,
+        "penalty_per_fold": [
+          0.01,
+          0.01,
+          0.01,
+          0.01,
+          0.01
+        ],
+        "layer_independent": false
+      },
+      "bilinear": {
+        "delta_pearson": 0.26363967370194163,
+        "fold_sd": 0.002538335569933749,
+        "n_folds": 5,
+        "penalty_mean": 0.01,
+        "penalty_per_fold": [
+          0.01,
+          0.01,
+          0.01,
+          0.01,
+          0.01
+        ],
+        "layer_independent": false
+      },
+      "graph_neighbour": {
+        "delta_pearson": 0.2539783314159313,
+        "fold_sd": 0.008165946343462618,
+        "n_folds": 5,
+        "penalty_mean": 2.0,
+        "penalty_per_fold": [
+          2.0,
+          2.0,
+          2.0,
+          2.0,
+          2.0
+        ],
+        "layer_independent": true
+      },
+      "linear": {
+        "delta_pearson": 0.23590188203160872,
+        "fold_sd": 0.004411574888473267,
+        "n_folds": 5,
+        "penalty_mean": 100.0,
+        "penalty_per_fold": [
+          100.0,
+          100.0,
+          100.0,
+          100.0,
+          100.0
+        ],
+        "layer_independent": false
+      },
+      "_coverage": {
+        "held_out_covered": 49,
+        "held_out_total": 49,
+        "layer_genes": 11551,
+        "dims": 64
+      }
+    },
+    "n2v_clean": {
+      "mean_effect": {
+        "delta_pearson": 0.21010208929943358,
+        "fold_sd": 0.0015378304728023426,
+        "n_folds": 5,
+        "penalty_mean": 0.01,
+        "penalty_per_fold": [
+          0.01,
+          0.01,
+          0.01,
+          0.01,
+          0.01
+        ],
+        "layer_independent": false
+      },
+      "bilinear": {
+        "delta_pearson": 0.25317342462098097,
+        "fold_sd": 0.0096278565387795,
+        "n_folds": 5,
+        "penalty_mean": 1.0,
+        "penalty_per_fold": [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "layer_independent": false
+      },
+      "graph_neighbour": {
+        "delta_pearson": 0.2539783314159313,
+        "fold_sd": 0.008165946343462618,
+        "n_folds": 5,
+        "penalty_mean": 2.0,
+        "penalty_per_fold": [
+          2.0,
+          2.0,
+          2.0,
+          2.0,
+          2.0
+        ],
+        "layer_independent": true
+      },
+      "linear": {
+        "delta_pearson": 0.22354360105073892,
+        "fold_sd": 0.006931497860031559,
+        "n_folds": 5,
+        "penalty_mean": 8020.0,
+        "penalty_per_fold": [
+          100.0,
+          10000.0,
+          10000.0,
+          10000.0,
+          10000.0
+        ],
+        "layer_independent": false
+      },
+      "_coverage": {
+        "held_out_covered": 49,
+        "held_out_total": 49,
+        "layer_genes": 11551,
+        "dims": 64
+      }
+    },
+    "n2v_expressed": {
+      "mean_effect": {
+        "delta_pearson": 0.21010208929943358,
+        "fold_sd": 0.0015378304728023426,
+        "n_folds": 5,
+        "penalty_mean": 0.01,
+        "penalty_per_fold": [
+          0.01,
+          0.01,
+          0.01,
+          0.01,
+          0.01
+        ],
+        "layer_independent": false
+      },
+      "bilinear": {
+        "delta_pearson": 0.25599731930216235,
+        "fold_sd": 0.005481952676737739,
+        "n_folds": 5,
+        "penalty_mean": 1.0,
+        "penalty_per_fold": [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "layer_independent": false
+      },
+      "graph_neighbour": {
+        "delta_pearson": 0.2539783314159313,
+        "fold_sd": 0.008165946343462618,
+        "n_folds": 5,
+        "penalty_mean": 2.0,
+        "penalty_per_fold": [
+          2.0,
+          2.0,
+          2.0,
+          2.0,
+          2.0
+        ],
+        "layer_independent": true
+      },
+      "linear": {
+        "delta_pearson": 0.22148695761612208,
+        "fold_sd": 0.00597962997991356,
+        "n_folds": 5,
+        "penalty_mean": 8020.0,
+        "penalty_per_fold": [
+          100.0,
+          10000.0,
+          10000.0,
+          10000.0,
+          10000.0
+        ],
+        "layer_independent": false
+      },
+      "_coverage": {
+        "held_out_covered": 49,
+        "held_out_total": 49,
+        "layer_genes": 8172,
+        "dims": 64
+      }
+    }
+  }
+}

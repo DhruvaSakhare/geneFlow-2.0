@@ -1,0 +1,73 @@
+{
+  "effects": "/work3/s225191/geneflow2/data/h1_full.npz",
+  "min_cells": 0,
+  "with_baseline": false,
+  "n_held_out": 58,
+  "median_cells": 1071,
+  "results": {
+    "string_clean": {
+      "graph_net": {
+        "delta_pearson": 0.18744849474828792,
+        "fold_sd": 0.003045199196979438,
+        "n_folds": 5,
+        "penalty_mean": 0.0,
+        "penalty_per_fold": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "layer_independent": false
+      },
+      "mean_effect": {
+        "delta_pearson": 0.20081134823568658,
+        "fold_sd": 0.0015902270189360652,
+        "n_folds": 5,
+        "penalty_mean": 0.01,
+        "penalty_per_fold": [
+          0.01,
+          0.01,
+          0.01,
+          0.01,
+          0.01
+        ],
+        "layer_independent": false
+      },
+      "bilinear": {
+        "delta_pearson": 0.24588102342973736,
+        "fold_sd": 0.002641059900851745,
+        "n_folds": 5,
+        "penalty_mean": 0.01,
+        "penalty_per_fold": [
+          0.01,
+          0.01,
+          0.01,
+          0.01,
+          0.01
+        ],
+        "layer_independent": false
+      },
+      "graph_neighbour": {
+        "delta_pearson": 0.23787920795479667,
+        "fold_sd": 0.006500562525098743,
+        "n_folds": 5,
+        "penalty_mean": 2.0,
+        "penalty_per_fold": [
+          2.0,
+          2.0,
+          2.0,
+          2.0,
+          2.0
+        ],
+        "layer_independent": true
+      },
+      "_coverage": {
+        "held_out_covered": 50,
+        "held_out_total": 58,
+        "layer_genes": 11551,
+        "dims": 64
+      }
+    }
+  }
+}

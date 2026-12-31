@@ -245,7 +245,9 @@ def neighbour_enrichment(neighbours, labels) -> np.ndarray:
 def embed(matrix, symbols, core, batch, control, umi, channel, seed: int) -> dict:
     import anndata as ad
     import scanpy as sc
+    from sklearn.decomposition import PCA
     from sklearn.neighbors import NearestNeighbors
+    from umap import UMAP
 
     keep = np.asarray((matrix > 0).sum(axis=0)).ravel() >= 10
     keep &= symbols != ""
@@ -261,14 +263,11 @@ def embed(matrix, symbols, core, batch, control, umi, channel, seed: int) -> dic
     chosen = sc.pp.highly_variable_genes(adata[core], n_top_genes=2000, inplace=False)
     values = adata.X[:, chosen["highly_variable"].to_numpy()].toarray()
     centre = values[core].mean(axis=0)
-    from sklearn.decomposition import PCA
-
     pca = PCA(50, random_state=seed).fit(values[core] - centre)
     pcs = pca.transform(values - centre).astype(np.float32)
 
-    space = ad.AnnData(pcs)
-    sc.pp.neighbors(space, n_neighbors=15, use_rep="X", random_state=seed)
-    sc.tl.umap(space, min_dist=0.3, random_state=seed)
+    # umap-learn directly: scanpy's neighbours step fails against the cluster's scipy.
+    picture = UMAP(n_neighbors=15, min_dist=0.3, random_state=seed).fit_transform(pcs)
 
     inner = pcs[core]
     near = NearestNeighbors(n_neighbors=31, n_jobs=-1).fit(inner)
@@ -277,7 +276,7 @@ def embed(matrix, symbols, core, batch, control, umi, channel, seed: int) -> dic
     weight = weight / weight.sum()
     cycle = adata.obs[["S_score", "G2M_score"]].to_numpy()
     out = {
-        "umap": space.obsm["X_umap"].astype(np.float32),
+        "umap": picture.astype(np.float32),
         "phase": adata.obs["phase"].to_numpy().astype(str),
         "cycle_genes": np.array([len(p) for p in phases]),
         "pca_share_of_hvg": np.array(pca.explained_variance_ratio_.sum()),
@@ -342,6 +341,8 @@ def main() -> int:
         summary["n_channels_total"] = np.array(len(np.unique(obs[line.channel])))
     np.savez_compressed(args.out / f"{line.key}_summary.npz", **summary)
 
+    # Kept because reading the sample back out of the raw files is the slow part.
+    sp.save_npz(args.out / f"{line.key}_sample.npz", matrix)
     channel = obs[line.channel][rows] if line.channel else None
     picture = embed(matrix, symbols, core, batch[rows], targets[rows] == line.control, umi[rows],
                     channel, args.seed)

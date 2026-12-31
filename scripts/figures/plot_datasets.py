@@ -59,8 +59,18 @@ def compact(value, _=None) -> str:
     return f"{value:,.0f}" if value >= 1 or value == 0 else f"{value:g}"
 
 
+def wrap(note: str, width: float) -> str:
+    """The caption, folded to the figure's width. Explicit breaks in it are kept."""
+    import textwrap
+
+    per_line = int(width * 19.5)
+    return "\n".join(line for part in note.split("\n")
+                     for line in textwrap.wrap(part, per_line) or [""])
+
+
 def save(fig, out: Path, name: str, title: str, note: str) -> None:
     height = fig.get_size_inches()[1]
+    note = wrap(note, fig.get_size_inches()[0])
     fig.suptitle(title, x=0.012, y=1 - 0.10 / height, ha="left", va="top", fontsize=12.5,
                  fontweight="bold")
     fig.text(0.012, 1 - 0.36 / height, note, ha="left", va="top", fontsize=8.5, color=MUTED,
@@ -182,7 +192,8 @@ def umap_figure(key: str, data: Path, out: Path) -> None:
             "Counts per 10,000, log1p, 2,000 variable genes, 50 principal components, 15 "
             "neighbours. No batch correction."
         )
-    fig, axes = layout(9.6, 8.6, 2, 2, 3)
+    lines = len(wrap(note, 9.6).split("\n"))
+    fig, axes = layout(9.6, 8.6 + 0.17 * max(lines - 2, 0), lines, 2, 3)
     fig.get_layout_engine().set(h_pad=0.13)
     ax = axes.ravel()
 
@@ -194,7 +205,7 @@ def umap_figure(key: str, data: Path, out: Path) -> None:
                     [str(n).title() for n in names], f"Batch (all {total})", size)
             return
         names, masks, score = _least_mixed(labels, core, mixing)
-        names = [f"batch {n}" if n.isdigit() else n for n in names]
+        names = [f"{noun.lower()} {n}" if n.isdigit() else n for n in names]
         _groups(axis, xy, masks, [BLUE, ORANGE, AQUA],
                 [f"{n}: {v:.1f}x chance" for n, v in zip(names, score, strict=True)],
                 f"{noun}: the 3 least mixed of {total}", size)

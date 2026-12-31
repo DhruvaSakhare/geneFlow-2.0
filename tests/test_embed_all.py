@@ -127,3 +127,16 @@ def test_cycle_reference_is_expression_matched_and_excludes_the_set():
     assert not np.isin(reference, wanted).any()
     # Drawn from the same expression bin, so their means sit beside the set's.
     assert abs(means[reference].mean() - means[wanted].mean()) < 1.0
+
+
+def test_dense_blocks_give_what_sparse_blocks_give():
+    """Files store counts dense or sparse; the projection must not care which."""
+    counts, totals, basis = fixture()
+    want_pcs, want_cycle = direct(counts, totals, basis)
+    project = Projection(basis, N, WIDTH)
+    for start in range(0, N, 50):
+        rows = np.arange(start, min(start + 50, N))
+        project.add_rows(rows, np.asarray(counts[rows].todense()), totals[rows])
+    pcs, cycle, _ = project.finish()
+    assert np.allclose(pcs, want_pcs, atol=1e-4)
+    assert np.allclose(cycle, want_cycle, atol=1e-5)

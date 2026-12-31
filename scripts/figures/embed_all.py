@@ -101,7 +101,8 @@ def fit_basis(matrix, symbols, n_genes: int, seed: int) -> dict:
     chosen = sc.pp.highly_variable_genes(adata[:, named], n_top_genes=n_genes, inplace=False)
     hvg = np.flatnonzero(named)[chosen["highly_variable"].to_numpy()]
 
-    values = np.asarray(adata.X[:, hvg].todense() if sp.issparse(adata.X) else adata.X[:, hvg])
+    picked = adata.X[:, hvg]
+    values = np.asarray(picked.todense() if sp.issparse(picked) else picked)
     pca = PCA(50, random_state=seed).fit(values)
     say(f"{len(hvg)} variable genes, {pca.explained_variance_ratio_.sum():.1%} of their variance")
 
@@ -129,6 +130,16 @@ def columns_needed(basis: dict, width: int) -> np.ndarray:
 # ---------------------------------------------------------------- the streaming projection
 
 
+def normalise(block, totals: np.ndarray):
+    """Counts per 10,000 and log1p, on whatever the file hands over. Empty cells stay zero."""
+    scale = np.where(totals > 0, 1e4 / np.maximum(totals, 1), 0.0).astype(np.float32)
+    if sp.issparse(block):
+        block = sp.csr_matrix(block, dtype=np.float32, copy=True)
+        block.data = np.log1p(block.data * np.repeat(scale, np.diff(block.indptr)))
+        return block
+    return np.log1p(np.asarray(block, dtype=np.float32) * scale[:, None])
+
+
 class Projection:
     """Accumulates 50 components and two cell-cycle scores for every cell, block by block."""
 
@@ -150,19 +161,17 @@ class Projection:
             self.sets.append(sp.csr_matrix(weight.reshape(-1, 1)))
 
     def add_rows(self, rows: np.ndarray, block, totals: np.ndarray) -> None:
-        """One block of cells, over the whole gene axis."""
-        block = sp.csr_matrix(block, dtype=np.float32)
-        scale = np.where(totals > 0, 1e4 / np.maximum(totals, 1), 0.0).astype(np.float32)
-        block.data = np.log1p(block.data * np.repeat(scale, np.diff(block.indptr)))
+        """One block of cells, over the whole gene axis. Dense or sparse, as the file stores it."""
+        block = normalise(block, totals)
         self.pcs[rows] = block[:, self.basis["hvg"]] @ self.basis["components"].T
         for i, weights in enumerate(self.sets):
-            self.cycle[rows, i] = (block @ weights).toarray().ravel()
+            product = block @ weights
+            self.cycle[rows, i] = np.asarray(
+                product.toarray() if sp.issparse(product) else product).ravel()
 
     def add_columns(self, columns: np.ndarray, block, totals: np.ndarray) -> None:
         """One group of genes, over every cell. ``block`` is cells x len(columns)."""
-        block = sp.csr_matrix(block, dtype=np.float32)
-        scale = np.where(totals > 0, 1e4 / np.maximum(totals, 1), 0.0).astype(np.float32)
-        block.data = np.log1p(block.data * np.repeat(scale, np.diff(block.indptr)))
+        block = normalise(block, totals)
         here = self.place[columns]
         if (here >= 0).any():
             keep = np.flatnonzero(here >= 0)
@@ -170,7 +179,9 @@ class Projection:
         for i, weights in enumerate(self.sets):
             part = weights[columns]
             if part.nnz:
-                self.cycle[:, i] += (block @ part).toarray().ravel()
+                product = block @ part
+                self.cycle[:, i] += np.asarray(
+                    product.toarray() if sp.issparse(product) else product).ravel()
 
     def finish(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         self.pcs += self.basis["offset"]
@@ -212,8 +223,7 @@ def read_sample_h5ad(handles, rows: np.ndarray):
             continue
         if dense:
             for lo, hi in runs(here):
-                parts.append(sp.csr_matrix(np.asarray(X[lo:hi])[here[(here >= lo) & (here < hi)]
-                                                                - lo]))
+                parts.append(np.asarray(X[lo:hi])[here[(here >= lo) & (here < hi)] - lo])
         elif X.attrs["encoding-type"] == "csr_matrix":
             indptr = X["indptr"][:].astype(np.int64)
             for lo, hi in runs(here):
@@ -224,7 +234,9 @@ def read_sample_h5ad(handles, rows: np.ndarray):
                 parts.append(part[here[(here >= lo) & (here < hi)] - lo])
         else:
             raise SystemExit("sample a column-compressed matrix with read_sample_csc")
-    return sp.vstack(parts, format="csr")
+    if all(isinstance(part, np.ndarray) for part in parts):
+        return np.vstack(parts)
+    return sp.vstack([sp.csr_matrix(part) for part in parts], format="csr")
 
 
 def runs(rows: np.ndarray, gap: int = 64) -> list[tuple[int, int]]:
@@ -271,7 +283,7 @@ def stream_h5ad_rows(handles, line: Line, unique, totals, project: Projection, b
         for start in range(0, size, block):
             stop = min(start + block, size)
             if dense:
-                part = sp.csr_matrix(np.asarray(X[start:stop]))
+                part = np.asarray(X[start:stop])
             else:
                 a, b = indptr[start], indptr[stop]
                 part = sp.csr_matrix(
@@ -279,7 +291,7 @@ def stream_h5ad_rows(handles, line: Line, unique, totals, project: Projection, b
                     shape=(stop - start, int(X.attrs["shape"][1])))
             rows = np.arange(offset + start, offset + stop)
             keep = unique[rows]
-            total = np.asarray(part.sum(axis=1)).ravel()
+            total = np.asarray(part.sum(axis=1)).ravel().astype(float)
             totals[rows[keep]] = total[keep]
             project.add_rows(rows[keep], part[keep], total[keep])
             say(f"  {offset + stop:,} cells projected")

@@ -27,6 +27,8 @@
 #BSUB -e logs/finetune_%J.err
 #BSUB -N
 
+# geneflow-queue: gpu -- this job trains or encodes on an accelerator and needs one.
+
 set -eu
 
 # ---- environment -------------------------------------------------------------

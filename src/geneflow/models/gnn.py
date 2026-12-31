@@ -130,12 +130,35 @@ class GeneGraphEncoder(nn.Module):
         self._index = {gene: i for i, gene in enumerate(self.gene_names)}
 
     def forward(self) -> torch.Tensor:
-        """Embed every gene in the graph.
+        """Embed every gene in the graph, starting from the learned node table.
 
         Returns:
             Shape ``(n_genes, out_dim)``.
         """
-        features = self.node_embedding.weight
+        return self.forward_from(self.node_embedding.weight)
+
+    def forward_from(self, features: torch.Tensor) -> torch.Tensor:
+        """Message passing from node features supplied by the caller.
+
+        The learned table is one choice of starting point and :meth:`forward` uses it. The other
+        is to seed each node with its frozen knowledge vector, which makes the GNN strictly "the
+        embedding plus propagation over the graph" — the comparison in
+        :mod:`geneflow.baselines.graph`. Separating the two means the convolutions are the same
+        code in both, so a difference between them is the starting point.
+
+        Args:
+            features: Shape ``(n_genes, embedding_dim)``, rows in the graph's node order.
+
+        Returns:
+            Shape ``(n_genes, out_dim)``.
+        """
+        expected = (self.node_embedding.num_embeddings, self.node_embedding.embedding_dim)
+        if tuple(features.shape) != expected:
+            raise ValueError(
+                f"node features are {tuple(features.shape)}, expected {expected} — one row per "
+                "graph node in the graph's own order. A mismatched row count would silently "
+                "embed the wrong genes."
+            )
         for i, conv in enumerate(self.convs):
             features = conv(features, self.edge_index, self.edge_weight)
             if i < len(self.convs) - 1:

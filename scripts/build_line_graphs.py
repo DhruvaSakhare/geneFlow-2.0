@@ -42,6 +42,17 @@ from geneflow.utils.logging import configure_logging, get_logger
 logger = get_logger("line_graphs")
 
 
+def _context_key(dataset: str, line: str) -> str:
+    """``dataset:line``, without doubling a prefix the line already carries.
+
+    `load_populations` namespaces a context as ``dataset:line`` for a multi-line dataset, but a
+    single-line config can arrive with the line ALREADY namespaced. Prefixing unconditionally then
+    produced ``vcc2025:vcc2025:H1``, and a --context filter naming the real key matched nothing --
+    which is how a job died 101 seconds in after reading all three h5ads correctly.
+    """
+    return line if line.startswith(f"{dataset}:") else f"{dataset}:{line}"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True)
@@ -84,7 +95,7 @@ def main() -> int:
             if matrix.shape[0] > args.max_control_cells:
                 matrix = matrix[: args.max_control_cells]
             # Detection rate, not mean expression: "is this protein here at all".
-            detection[f"{name}:{line}"] = (matrix > 0).mean(axis=0)
+            detection[_context_key(name, line)] = (matrix > 0).mean(axis=0)
             logger.info("%s:%s -- %d control cells", name, line, matrix.shape[0])
         axis = axis or list(data.feature_names or [])
 

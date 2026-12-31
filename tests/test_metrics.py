@@ -160,7 +160,7 @@ def test_score_populations_collects_the_per_perturbation_metrics(
     names = [f"g{i}" for i in range(15)]
     scores = score_populations(perturbed, perturbed, control, gene_names=names, top_k=5)
     assert set(scores) == {
-        "wasserstein",
+        "wasserstein_similarity",
         "delta_pearson",
         "delta_spearman",
         "de_jaccard_top5",

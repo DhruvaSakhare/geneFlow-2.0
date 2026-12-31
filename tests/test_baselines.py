@@ -467,13 +467,33 @@ def test_predicted_and_observed_sets_agree_on_genes_and_order(
 
 
 def test_thin_perturbations_flags_what_cell_eval_would_skip(data: PopulationData) -> None:
+    """Against cell-eval2's real floor of 4, read from context.MIN_CELLS rather than assumed.
+
+    This asserted that 10 cells was thin, which was true only against the 50 we had guessed. At
+    the real floor, 10 cells is comfortably enough and a 10-cell request must NOT be flagged --
+    the opposite assertion.
+    """
+    from geneflow.evaluation.cell_eval import MIN_CELLS_PER_PERTURBATION
+
     test = data.subset(cell_lines=["HepG2"])
     predicted = run_predictor(
         ControlMeanBaseline().fit(data),
         build_requests(test, "HepG2", n_cells=10),
         test.feature_names,
     )
-    assert predicted.thin_perturbations() == {gene: 10 for gene in GENES}
+    assert predicted.thin_perturbations() == {}, (
+        "10 cells clears cell-eval2's floor of 4, so nothing should be flagged"
+    )
+
+    below = run_predictor(
+        ControlMeanBaseline().fit(data),
+        build_requests(test, "HepG2", n_cells=MIN_CELLS_PER_PERTURBATION - 1),
+        test.feature_names,
+    )
+    assert below.thin_perturbations() == {
+        gene: MIN_CELLS_PER_PERTURBATION - 1 for gene in GENES
+    }
+
     plenty = run_predictor(
         ControlMeanBaseline().fit(data),
         build_requests(test, "HepG2", n_cells=200),

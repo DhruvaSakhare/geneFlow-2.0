@@ -148,21 +148,40 @@ def colourbar(ax, dots):
     return bar
 
 
+def labels_of(z, name: str) -> np.ndarray:
+    """A per-cell label column, stored as codes and names where there are millions of cells."""
+    if f"{name}_codes" in z:
+        return z[f"{name}_names"][z[f"{name}_codes"]]
+    return z[name]
+
+
 def umap_figure(key: str, data: Path, out: Path) -> None:
     line = LINES[key]
     z = np.load(data / f"{key}_umap.npz")
     s = np.load(data / f"{key}_summary.npz")
-    xy, core, target = z["umap"], z["core"], z["target"]
+    xy, core, target = z["umap"], z["core"], labels_of(z, "target")
     control = target == line.control
-    size = 1.6
-    note = (
-        f"{core.sum():,} of {s['cells'].sum():,} cells, drawn at random: "
-        f"{(core & ~control).sum():,} perturbed and {(core & control).sum():,} controls "
-        f"(controls are {s['cells'][s['is_control']].sum() / s['cells'].sum():.1%} of the full "
-        f"data), plus {(~core).sum()} extra cells of the three\nstrongest perturbations. "
-        "Counts per 10,000, log1p, 2,000 variable genes, 50 principal components, 15 neighbours. "
-        "No batch correction."
-    )
+    whole = bool(core.all()) and len(core) == int(s["cells"].sum())
+    size = float(np.clip(1.2e6 / len(xy), 0.06, 1.6))
+    if whole:
+        note = (
+            f"EVERY cell: {len(xy):,} of them, {(~control).sum():,} perturbed and "
+            f"{control.sum():,} non-targeting controls. Counts per 10,000, log1p, 2,000 variable "
+            "genes, 50 principal components, 15 neighbours. The genes, the components and the "
+            f"cell-cycle reference set are fixed on a sample of {int(z['basis_cells']):,} cells "
+            "and\napplied to all of them. No batch correction."
+            + ("" if bool(z["seeded"]) else " Too large to embed with a fixed seed, so this "
+               "layout is one of many the same data would give.")
+        )
+    else:
+        note = (
+            f"{core.sum():,} of {s['cells'].sum():,} cells, drawn at random: "
+            f"{(core & ~control).sum():,} perturbed and {(core & control).sum():,} controls "
+            f"(controls are {s['cells'][s['is_control']].sum() / s['cells'].sum():.1%} of the full "
+            f"data), plus {(~core).sum()} extra cells of the three\nstrongest perturbations. "
+            "Counts per 10,000, log1p, 2,000 variable genes, 50 principal components, 15 "
+            "neighbours. No batch correction."
+        )
     fig, axes = layout(9.6, 8.6, 2, 2, 3)
     fig.get_layout_engine().set(h_pad=0.13)
     ax = axes.ravel()
@@ -180,7 +199,7 @@ def umap_figure(key: str, data: Path, out: Path) -> None:
                 [f"{n}: {v:.1f}x chance" for n, v in zip(names, score, strict=True)],
                 f"{noun}: the 3 least mixed of {total}", size)
 
-    batches(ax[0], z["batch"], z["mixing_batch"], "Batch")
+    batches(ax[0], labels_of(z, "batch"), z["mixing_batch"], "Batch")
     _groups(ax[1], xy, [~control, control], [REST, BLUE], ["perturbed", "non-targeting control"],
             "Control or perturbed", size)
     norm = LogNorm(*np.percentile(z["umi"], [1, 99]))
@@ -199,8 +218,8 @@ def umap_figure(key: str, data: Path, out: Path) -> None:
     _groups(ax[4], xy, [target == g for g in strong], [BLUE, ORANGE, AQUA],
             [f"{g} ({(target == g).sum()} cells)" for g in strong],
             "Three strongest perturbations", size)
-    if "channel" in z:
-        batches(ax[5], z["channel"], z["mixing_channel"], "Channel")
+    if "mixing_channel" in z:
+        batches(ax[5], labels_of(z, "channel"), z["mixing_channel"], "Channel")
     else:
         mixing = z["mixing_batch"]
         inner = xy[core]

@@ -264,6 +264,16 @@ def build_parser() -> argparse.ArgumentParser:
         "need one vector each, and because it is only worth asking on a line deep enough to "
         "estimate a covariance: ten cells per gene, so 25 cells a half supports five genes.",
     )
+    parser.add_argument(
+        "--covariance-genes",
+        type=int,
+        default=None,
+        help="how many genes the covariance and bimodality metrics are computed on. Left unset "
+        "it follows the cell count at ten cells a gene, which is the right default and the wrong "
+        "thing for a DEPTH LADDER: the H1 table's 200- and 800-cell columns were scored on 10 and "
+        "40 genes, so the two differences are confounded and neither can be read alone. Fix it "
+        "here to vary depth and gene count one at a time.",
+    )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", default=None)
     return parser
@@ -376,6 +386,31 @@ def main() -> int:
         train = _only(data, line, [k for k in keys if k not in held])
         test = _only(data, line, sorted(held, key=str))
 
+        # DOES BATCH-MATCHED DIFFERENCING ACTUALLY REACH THE EFFECTS? Not a rhetorical question.
+        # On 27 Dec the loader logged "effects will be computed within batch" truthfully and the
+        # labels were then dropped in three separate places downstream, so every number that night
+        # was a pooled difference and nothing said so. The loader's log is a statement about the
+        # file; this is a statement about the arrays the arms will actually fit, taken by asking
+        # PopulationData the same question the arms ask it. A median of 0 here means the labels
+        # were lost between the file and this line, whatever the loader said.
+        contributing = [
+            0 if (per_batch := train.effect_per_batch(key)) is None else len(per_batch)
+            for key in list(train.perturbed)[:200]
+        ]
+        print(
+            f"\n{line}: batches behind each training effect over "
+            f"{len(contributing)} sampled perturbations - median "
+            f"{int(np.median(contributing))}, min {min(contributing)}, max {max(contributing)}, "
+            f"{sum(1 for c in contributing if c == 0)} with none"
+        )
+        if max(contributing) == 0:
+            logger.warning(
+                "%s: NO perturbation is differenced within batch; every effect below is a "
+                "pooled difference. Check the config's obs_keys.batch and that nothing between "
+                "the loader and here dropped the labels.",
+                line,
+            )
+
         # The vs-rest DEG reference is every perturbed cell in the line that this run holds, not
         # only the held-out ones. With a few dozen held-out perturbations as the only reference,
         # "differs from the other perturbations" would be a far weaker statement than intended.
@@ -426,7 +461,7 @@ def main() -> int:
 
         distributional = {}
         if args.distributional:
-            distributional = context.distributional_drf()
+            distributional = context.distributional_drf(top_n=args.covariance_genes)
             print(
                 "\n  -- DYNAMIC RANGE FRACTION, DISTRIBUTIONAL "
                 "(technical duplicate vs resampled control cells) --"
@@ -513,7 +548,9 @@ def main() -> int:
             # the family's position between "the best mean-shift arm possible" and "real cells"
             # is visible rather than asserted.
             if args.distributional and arm_profiles:
-                spread = context.score_arm_populations(arm_profiles)
+                spread = context.score_arm_populations(
+                    arm_profiles, top_n=args.covariance_genes
+                )
                 print(
                     "\n  -- THE SAME ARMS ON THE SPREAD METRICS "
                     "(each mean expanded through a fixed control draw) --"

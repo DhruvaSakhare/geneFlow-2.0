@@ -54,5 +54,6 @@ exec "$ROOT/venv/bin/python" scripts/run_calibration.py "$CONFIG" \
     ${PERTS:+--perturbations "$PERTS"} \
     ${HOLD:+--held-out "$HOLD"} \
     ${DIST:+--distributional} \
+    ${COVGENES:+--covariance-genes "$COVGENES"} \
     --seed "${SEED:-0}" \
     --out "$OUT"

@@ -24,6 +24,10 @@ CELLS=${CELLS:-400}
 HELD=${HELD:-0.2}
 MAXHELD=${MAXHELD:-150}
 LAYERS=${LAYERS:-"string=/work3/s225191/vcc/data/derived/string64.npz depmap=/work3/s225191/vcc/data/derived/depmap64.npz"}
+# Which arms to fit. The default is the three the first calibration runs used; the spread table
+# wants the residual form too, since that is the only arm that has ever beaten the mean-effect
+# floor and the question is whether beating it on the mean buys anything on the distribution.
+KINDS=${KINDS:-"mean_effect linear bilinear"}
 OUT=${OUT:-$ROOT/runs/calibration_${NAME}.json}
 
 cd "$CODE"
@@ -41,7 +45,7 @@ echo "commit=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 exec "$ROOT/venv/bin/python" scripts/run_calibration.py "$CONFIG" \
     --lines "$LINE" \
     --layers $LAYERS \
-    --kinds mean_effect linear bilinear \
+    --kinds $KINDS \
     --max-cells-per-group "$CELLS" \
     --held-out-fraction "$HELD" \
     --max-held-out "$MAXHELD" \

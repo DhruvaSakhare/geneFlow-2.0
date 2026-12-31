@@ -37,6 +37,7 @@ spent a week discovering we were accidentally rewarding.
 from __future__ import annotations
 
 import dataclasses
+import zlib
 from collections.abc import Mapping, Sequence
 
 import numpy as np
@@ -61,6 +62,7 @@ from geneflow.evaluation.distributional import (
     resampled_control,
     score_population,
 )
+from geneflow.evaluation.distributional import aggregate as distributional_aggregate
 from geneflow.utils.logging import get_logger
 
 logger = get_logger("calibration")
@@ -401,6 +403,111 @@ class CalibratedContext:
                 "negative_control": "resampled_control",
             }
         return out
+
+    def _shared_resample(self, gene: str, n_cells: int) -> np.ndarray:
+        """Which control rows an arm's population for ``gene`` is built from.
+
+        Deterministic in the gene's NAME rather than in the order the genes happen to be
+        iterated, so that every arm draws the SAME control cells for the same perturbation. That
+        is the whole point of this function existing: the arms here differ only in the mean they
+        predict, so if each drew its own bootstrap the table would show resampling noise and we
+        would have no way to tell it from a real difference between arms. With the draw held
+        fixed, any difference in the table is attributable to the predicted mean and to nothing
+        else — and, as :meth:`score_arm_populations` documents, there is no such difference to
+        find.
+
+        ``crc32`` rather than ``hash`` because Python salts string hashes per process, so a
+        ``hash``-seeded draw is reproducible within a run and not between runs — exactly the kind
+        of almost-reproducible that has cost this project numbers before.
+        """
+        self._require_cells()
+        assert self.control_cells is not None  # guarded above
+        seed = [int(self._distributional_seed), int(zlib.crc32(gene.encode()))]
+        return np.random.default_rng(seed).integers(
+            0, self.control_cells.shape[0], size=n_cells
+        )
+
+    def arm_populations(self, profiles: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
+        """One arm's predicted MEAN turned into the population that arm actually emits.
+
+        Every closed-form arm in this project predicts a perturbation by resampling real control
+        cells and adding one effect vector — ``geneflow.evaluation.report._populations`` does
+        exactly that, and so does the Rasmussen lab's cell-builder. So this is not a stand-in for
+        the arms' populations: it IS them, rebuilt here from the profile with the control draw
+        held fixed across arms.
+
+        The shift is ``profile - control_mean``: the arm claims a mean, and the population it
+        emits is the control cloud moved to that mean. Note what this means and why the next
+        method says it out loud — the arm's claim enters the population only through a constant
+        added to every cell, and a constant changes no variance, no covariance and no higher
+        moment.
+        """
+        self._require_cells()
+        out: dict[str, np.ndarray] = {}
+        for gene in self.genes:
+            reference = self.perturbations[gene]
+            assert reference.truth_cells is not None
+            n_cells = reference.truth_cells.shape[0]
+            rows = self._shared_resample(gene, n_cells)
+            shift = np.asarray(profiles[gene], dtype=np.float64) - self.control_mean
+            out[gene] = np.asarray(self.control_cells, dtype=np.float64)[rows] + shift
+        return out
+
+    def score_arm_populations(
+        self,
+        arms: Mapping[str, Mapping[str, np.ndarray]],
+        top_n: int | None = None,
+    ) -> dict[str, dict[str, float]]:
+        """Every arm's profile, scored on the SPREAD metrics, beside the two controls.
+
+        ``arms`` is ``{arm name: {gene: profile}}`` — mean profiles, as every other part of this
+        module takes them. Each is expanded by :meth:`arm_populations` and scored by
+        :meth:`score_distribution`.
+
+        WHAT THIS TABLE IS FOR, and it is not picking a winner. Expanding a mean through a fixed
+        control draw makes every arm's population ``control_rows + constant``. Variance,
+        covariance and Sarle's coefficient are all invariant to adding a constant to every cell,
+        so every metric in :mod:`geneflow.evaluation.distributional` returns the SAME value for
+        every arm, to the last bit, however good or bad its mean is. ``tests/
+        test_distributional_arms.py`` pins that: two arms whose predicted means differ by an
+        arbitrary vector score identically.
+
+        So the table answers a different and more useful question. It measures how far the whole
+        FAMILY of mean-shift arms sits from a real population, by putting it between the two
+        controls: ``observed_mean`` is the best any mean-shift arm could ever do (shifted to the
+        truth's own mean — the negative control of :meth:`distributional_drf`, rebuilt on the same
+        draw) and ``technical_duplicate`` is real cells. An arm cannot beat ``observed_mean`` on
+        any of these metrics, and the gap from there to ``technical_duplicate`` is the headroom
+        that only a model emitting a genuine population can take. Reporting it is the honest way
+        to say "the closed-form arms have nowhere to win here" with a measurement instead of an
+        argument.
+        """
+        self._require_cells()
+        rows: dict[str, dict[str, float]] = {}
+        for name, profiles in arms.items():
+            missing = [gene for gene in self.genes if gene not in profiles]
+            if missing:
+                raise KeyError(
+                    f"{name} has no prediction for {len(missing)} held-out genes ({missing[:5]})"
+                )
+            rows[name] = distributional_aggregate(
+                list(self.score_distribution(self.arm_populations(profiles), top_n).values())
+            )
+
+        observed_mean = {
+            gene: np.asarray(self.perturbations[gene].truth_cells, dtype=np.float64).mean(axis=0)
+            for gene in self.genes
+        }
+        rows["observed_mean"] = distributional_aggregate(
+            list(self.score_distribution(self.arm_populations(observed_mean), top_n).values())
+        )
+        duplicates = {
+            gene: self.perturbations[gene].duplicate_cells for gene in self.genes
+        }
+        rows["technical_duplicate"] = distributional_aggregate(
+            list(self.score_distribution(duplicates, top_n).values())
+        )
+        return rows
 
 
 def aggregate(rows: Mapping[str, Mapping[str, float]]) -> dict[str, float]:

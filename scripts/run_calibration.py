@@ -74,6 +74,23 @@ METRIC_ORDER = [
     "r2_deltapert",
 ]
 
+#: The spread metrics, delta forms first: those are the ones to report, since a prediction that
+#: copies control cells has the controls' covariance exactly and the raw forms flatter it for the
+#: same reason delta Pearson flattered a constant.
+DISTRIBUTIONAL_ORDER = [
+    "delta_cov_corr",
+    "delta_cov_ccc",
+    "delta_var_log_pearson",
+    "bimodality_pearson",
+    "bimodality_mae",
+    "cov_eig_ratio",
+    "cov_corr",
+    "cov_ccc",
+    "var_log_pearson",
+    "var_log_ratio_abs",
+    "n_genes_scored",
+]
+
 
 def load_layer(path: str) -> dict[str, np.ndarray]:
     """A knowledge layer's ``.npz`` as ``{gene: vector}``, reading each stored array once.
@@ -446,6 +463,7 @@ def main() -> int:
             print(f"\n  ---- {layer_name}: {covered} of {len(genes)} held-out genes covered ----")
 
             table: dict[str, dict[str, float]] = {}
+            arm_profiles: dict[str, dict[str, np.ndarray]] = {}
             for control_name in (
                 "mean_baseline",
                 "control_baseline",
@@ -475,7 +493,10 @@ def main() -> int:
                     )
                     continue
                 table[kind] = aggregate(context.score(profiles))
-                del profiles
+                if args.distributional:
+                    arm_profiles[kind] = profiles
+                else:
+                    del profiles
                 gc.collect()
 
             print(_format_table(table, METRIC_ORDER))
@@ -483,6 +504,24 @@ def main() -> int:
                 "genes_covered": covered,
                 "arms": table,
             }
+
+            # The same arms on the SPREAD metrics. Each arm's mean is expanded back into the
+            # population the arm actually emits — resampled control cells plus one effect vector
+            # — with the control draw held fixed across arms, so the table isolates the predicted
+            # mean's contribution to the spread. It has none: see
+            # CalibratedContext.score_arm_populations. The two controls are printed with them, so
+            # the family's position between "the best mean-shift arm possible" and "real cells"
+            # is visible rather than asserted.
+            if args.distributional and arm_profiles:
+                spread = context.score_arm_populations(arm_profiles)
+                print(
+                    "\n  -- THE SAME ARMS ON THE SPREAD METRICS "
+                    "(each mean expanded through a fixed control draw) --"
+                )
+                print(_format_table(spread, DISTRIBUTIONAL_ORDER))
+                line_results["layers"][layer_name]["spread"] = spread
+                arm_profiles.clear()
+                gc.collect()
             if args.out:  # written per layer, so a later failure keeps the finished rows
                 results[line] = line_results
                 Path(args.out).write_text(json.dumps(results, indent=2))

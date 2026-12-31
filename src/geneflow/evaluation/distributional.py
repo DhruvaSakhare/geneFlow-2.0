@@ -59,6 +59,7 @@ __all__ = [
     "split_halves",
     "bimodality_coefficient",
     "concordance",
+    "control_variances",
     "covariance_agreement",
     "effective_dimension",
     "gene_subset",
@@ -177,7 +178,10 @@ def _variances(population: np.ndarray) -> np.ndarray:
 
 
 def log_variance_agreement(
-    predicted: np.ndarray, observed: np.ndarray, floor: float = 1e-8
+    predicted: np.ndarray,
+    observed: np.ndarray,
+    floor: float = 1e-8,
+    predicted_variances: np.ndarray | None = None,
 ) -> float:
     """Pearson correlation of log per-gene variances, across genes.
 
@@ -186,7 +190,7 @@ def log_variance_agreement(
     variance in either population; genes floored in both are dropped rather than counted as
     agreeing, since two zeros agree trivially.
     """
-    pred_var = _variances(predicted)
+    pred_var = _variances(predicted) if predicted_variances is None else predicted_variances
     obs_var = _variances(observed)
     usable = np.isfinite(pred_var) & np.isfinite(obs_var)
     usable &= (pred_var > floor) | (obs_var > floor)
@@ -336,12 +340,28 @@ def _bimodality_profile(population: np.ndarray, genes: np.ndarray) -> np.ndarray
     return np.array([bimodality_coefficient(population[:, gene]) for gene in genes])
 
 
+def control_variances(control: np.ndarray) -> np.ndarray:
+    """The control population's per-gene variance, to be computed ONCE and passed in.
+
+    Not an optimisation in the usual sense — it is what makes an uncapped control pool usable.
+    Every delta metric references the control population, so :func:`score_population` scans it
+    once per call, and it is called twice per perturbation plus once more per delta metric for
+    :func:`perfect_reference`: about five hundred times on a hundred held-out genes. With the
+    20,000-cell cap that was a few seconds; with KOLF2.1J's full 146,747 controls over a
+    4,000-gene panel it is a 4.7 GB float64 scan each time, and numpy's ``var`` allocates a
+    temporary of the same size, so the measurement spends most of its time recomputing one
+    constant. Caching it changes no number: there is a test asserting the two paths agree.
+    """
+    return _variances(control)
+
+
 def score_population(
     predicted: np.ndarray,
     observed: np.ndarray,
     control: np.ndarray,
     weights: np.ndarray | None = None,
     top_n: int | None = None,
+    control_variances: np.ndarray | None = None,
 ) -> dict[str, float]:
     """Every distributional metric for one perturbation.
 
@@ -375,7 +395,9 @@ def score_population(
     )
 
     var_pearson = log_variance_agreement(predicted, observed)
-    control_var_pearson = log_variance_agreement(control, observed)
+    control_var_pearson = log_variance_agreement(
+        control, observed, predicted_variances=control_variances
+    )
     cov_corr, cov_ccc = covariance_agreement(predicted, observed, genes)
     control_cov_corr, control_cov_ccc = covariance_agreement(control, observed, genes)
 
@@ -426,6 +448,7 @@ def perfect_reference(
     control: np.ndarray,
     weights: np.ndarray | None = None,
     top_n: int | None = None,
+    control_variances: np.ndarray | None = None,
 ) -> dict[str, float]:
     """What a flawless predictor scores on each metric, for THIS perturbation.
 
@@ -444,7 +467,14 @@ def perfect_reference(
     short because of cell count. That is the same caveat the mean metrics carry and is why the
     depth ladder matters for these too.
     """
-    return score_population(observed, observed, control, weights=weights, top_n=top_n)
+    return score_population(
+        observed,
+        observed,
+        control,
+        weights=weights,
+        top_n=top_n,
+        control_variances=control_variances,
+    )
 
 
 def split_halves(n_cells: int, rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:

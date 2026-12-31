@@ -58,6 +58,7 @@ from geneflow.evaluation.calibrated import (
 )
 from geneflow.evaluation.distributional import (
     DISTRIBUTIONAL_DIRECTION,
+    control_variances,
     perfect_reference,
     resampled_control,
     score_population,
@@ -327,6 +328,7 @@ class CalibratedContext:
         distribution, so it gets no credit and no blame for one.
         """
         self._require_cells()
+        variances = control_variances(np.asarray(self.control_cells, dtype=np.float64))
         out: dict[str, dict[str, float]] = {}
         for gene in self.genes:
             reference = self.perturbations[gene]
@@ -337,6 +339,7 @@ class CalibratedContext:
                 self.control_cells,
                 weights=reference.weights,
                 top_n=top_n,
+                control_variances=variances,
             )
         return out
 
@@ -352,6 +355,20 @@ class CalibratedContext:
         populations = self.distributional_populations()
         positive_rows = self.score_distribution(populations["technical_duplicate"], top_n)
         negative_rows = self.score_distribution(populations["resampled_control"], top_n)
+        # The per-perturbation ceiling, measured once per gene rather than once per (gene,
+        # metric). It does not depend on the metric, and recomputing it inside the metric loop
+        # scanned the control population three times per perturbation for one answer.
+        variances = control_variances(np.asarray(self.control_cells, dtype=np.float64))
+        ceiling_rows = {
+            gene: perfect_reference(
+                self.perturbations[gene].truth_cells,
+                self.control_cells,
+                weights=self.perturbations[gene].weights,
+                top_n=top_n,
+                control_variances=variances,
+            )
+            for gene in self.genes
+        }
 
         out: dict[str, dict[str, float]] = {}
         for metric, (higher_better, tabled) in DISTRIBUTIONAL_DIRECTION.items():
@@ -367,12 +384,7 @@ class CalibratedContext:
                 if not np.isfinite(p_value) or not np.isfinite(n_value):
                     continue
                 if tabled is None:
-                    perfect = perfect_reference(
-                        reference.truth_cells,
-                        self.control_cells,
-                        weights=reference.weights,
-                        top_n=top_n,
-                    )[metric]
+                    perfect = ceiling_rows[gene][metric]
                     if not np.isfinite(perfect):
                         continue
                 else:

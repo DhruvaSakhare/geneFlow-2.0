@@ -144,3 +144,32 @@ def test_arm_populations_need_cells():
     )
     with pytest.raises(ValueError, match="without cells"):
         context.arm_populations({gene: context.control_mean for gene in context.genes})
+
+
+def test_caching_the_control_variances_changes_no_number():
+    """The optimisation that makes an uncapped control pool usable must be exactly that.
+
+    Every delta metric references the control population, so its per-gene variance was recomputed
+    on every call — about five hundred times for a hundred held-out genes, each a full scan of a
+    pool that is 146,747 cells on KOLF2.1J. Passing it in once is worth doing only if it is
+    provably the same computation, so this asserts the two paths agree bit for bit rather than
+    approximately.
+    """
+    from geneflow.evaluation.distributional import (
+        control_variances,
+        score_population,
+    )
+
+    rng = np.random.default_rng(3)
+    control = rng.normal(2.0, 1.0, size=(300, 40))
+    observed = rng.normal(2.2, 1.3, size=(80, 40))
+    predicted = rng.normal(2.1, 1.0, size=(80, 40))
+    plain = score_population(predicted, observed, control, top_n=10)
+    cached = score_population(
+        predicted,
+        observed,
+        control,
+        top_n=10,
+        control_variances=control_variances(control),
+    )
+    assert plain == cached

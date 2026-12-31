@@ -141,6 +141,13 @@ def _least_mixed(labels, core, mixing, minimum=40):
     return names[top], [labels == names[i] for i in top], score[top]
 
 
+def colourbar(ax, dots):
+    bar = ax.figure.colorbar(dots, cax=ax.inset_axes([0.02, -0.06, 0.7, 0.03]),
+                             orientation="horizontal")
+    bar.outline.set_visible(False)
+    return bar
+
+
 def umap_figure(key: str, data: Path, out: Path) -> None:
     line = LINES[key]
     z = np.load(data / f"{key}_umap.npz")
@@ -156,7 +163,8 @@ def umap_figure(key: str, data: Path, out: Path) -> None:
         "Counts per 10,000, log1p, 2,000 variable genes, 50 principal components, 15 neighbours. "
         "No batch correction."
     )
-    fig, axes = layout(9.6, 8.0, 2, 2, 3)
+    fig, axes = layout(9.6, 8.6, 2, 2, 3)
+    fig.get_layout_engine().set(h_pad=0.13)
     ax = axes.ravel()
 
     def batches(axis, labels, mixing, noun):
@@ -167,6 +175,7 @@ def umap_figure(key: str, data: Path, out: Path) -> None:
                     [str(n).title() for n in names], f"Batch (all {total})", size)
             return
         names, masks, score = _least_mixed(labels, core, mixing)
+        names = [f"batch {n}" if n.isdigit() else n for n in names]
         _groups(axis, xy, masks, [BLUE, ORANGE, AQUA],
                 [f"{n}: {v:.1f}x chance" for n, v in zip(names, score, strict=True)],
                 f"{noun}: the 3 least mixed of {total}", size)
@@ -177,8 +186,7 @@ def umap_figure(key: str, data: Path, out: Path) -> None:
     norm = LogNorm(*np.percentile(z["umi"], [1, 99]))
     dots = _points(ax[2], xy, z["umi"], size, cmap=SEQUENTIAL, norm=norm)
     ax[2].set_title("Total counts per cell")
-    bar = fig.colorbar(dots, ax=ax[2], orientation="horizontal", shrink=0.75, aspect=28, pad=0.02)
-    bar.outline.set_visible(False)
+    bar = colourbar(ax[2], dots)
     lo, hi = norm.vmin, norm.vmax
     ticks = [t for t in (1e3, 2e3, 5e3, 1e4, 2e4, 5e4, 1e5) if lo <= t <= hi]
     bar.set_ticks(ticks, labels=[compact(t) for t in ticks])
@@ -200,9 +208,7 @@ def umap_figure(key: str, data: Path, out: Path) -> None:
         dots = _points(ax[5], inner[order], np.clip(mixing[order], 0, 8), size, cmap=SEQUENTIAL,
                        vmin=0, vmax=8)
         ax[5].set_title("Neighbours from own batch, x chance")
-        bar = fig.colorbar(dots, ax=ax[5], orientation="horizontal", shrink=0.75, aspect=28,
-                           pad=0.02)
-        bar.outline.set_visible(False)
+        bar = colourbar(ax[5], dots)
         bar.set_ticks([1, 4, 8], labels=["1", "4", "8+"])
     lo, hi = np.percentile(xy, [0.1, 99.9], axis=0)
     for a in ax:
@@ -220,7 +226,7 @@ def load_summaries(data: Path) -> dict:
 
 
 def screen_size(summary, out: Path) -> None:
-    fig, axes = layout(9.6, 4.6, 2, 1, 3, bottom=0.3, sharey=True,
+    fig, axes = layout(9.6, 4.6, 2, 1, 3, bottom=0.4, sharey=True,
                        gridspec_kw={"width_ratios": [1, 1.25, 1.25]})
     colours = [DESIGN[LINES[k].design] for k in KEYS]
     perturbed = [~summary[k]["is_control"] for k in KEYS]
@@ -252,7 +258,7 @@ def screen_size(summary, out: Path) -> None:
 
 
 def depth(summary, out: Path) -> None:
-    fig, axes = layout(9.6, 4.4, 2, 1, 2, bottom=0.3, sharey=True)
+    fig, axes = layout(9.6, 4.4, 2, 1, 2, bottom=0.4, sharey=True)
     colours = [DESIGN[LINES[k].design] for k in KEYS]
     # The stored values are 1,001 evenly spaced quantiles of all cells, so percentiles of them are
     # percentiles of the cells.
@@ -310,7 +316,7 @@ def gene_overlap(summary, out: Path) -> None:
 def effect_sizes(data: Path, out: Path) -> None:
     z = np.load(data / "effects_summary.npz")
     colours = [DESIGN[LINES[k].design] for k in KEYS]
-    fig, axes = layout(9.6, 4.6, 2, 1, 3, bottom=0.3, sharey=True)
+    fig, axes = layout(9.6, 4.6, 2, 1, 3, bottom=0.4, sharey=True)
     spans(axes[0], [z[f"{k}/shared/rms"] for k in KEYS], colours, fmt=lambda v, _=None: f"{v:.2g}")
     axes[0].set_title("Measured effect size (rms)")
     spans(axes[1], [np.sign(z[f"{k}/shared/signal"]) * np.sqrt(np.abs(z[f"{k}/shared/signal"]))
@@ -323,7 +329,7 @@ def effect_sizes(data: Path, out: Path) -> None:
         a.axvline(0, color=MUTED, lw=0.9)
     row_labels(axes[0], KEYS)
     design_legend(fig)
-    save(fig, out, "effect_sizes", "Effect sizes, and how much of each is real",
+    save(fig, out, "effect_sizes", "Effect sizes, and how much of each reproduces",
          f"Every perturbation, on the {len(z['shared_genes']):,} genes all nine effect files "
          "share. The reproducible part compares two halves of each perturbation's cells,\nso "
          "sampling noise averages to zero in it, while it inflates the measured size.")
@@ -363,17 +369,21 @@ def screen_design(data: Path, runs: Path | None, out: Path) -> None:
                       ceiling["split_half_full_depth"]]
             ax.plot([values[0], values[2]], [y, y], color=REST, lw=2, zorder=1)
             for i, (value, colour) in enumerate(zip(values, (MUTED, BLUE, "white"), strict=True)):
-                ax.plot(value, y, "o", color=colour, ms=9, mec=INK if i == 2 else "white",
-                        mew=1.2, zorder=3)
+                if i == 0:  # a tall tick, so it stays visible where the next dot covers it
+                    ax.plot(value, y, "|", color=colour, ms=20, mew=2.5, zorder=3)
+                    continue
+                ax.plot(value, y, "o", color=colour, ms=8, mec=INK if i == 2 else "white",
+                        mew=1.2, zorder=4)
             ax.annotate(f"+{values[1] - values[0]:.3f}", ((values[0] + values[1]) / 2, y),
-                        (0, 9), textcoords="offset points", ha="center", fontsize=8.5)
+                        (0, 13), textcoords="offset points", ha="center", fontsize=8.5)
         ax.set_yticks([0, 1], ["Essential\nscreen", "Genome-wide\nscreen"], color=INK)
         ax.set_ylim(1.6, -0.6)
         ax.set_xlim(0, 0.56)
         ax.grid(False, axis="y")
         ax.set_title("Score on 240 held-out genes (delta Pearson)")
-        ax.legend([Line2D([], [], marker="o", ls="", color=c, mec=e, ms=7) for c, e in
-                   ((MUTED, "white"), (BLUE, "white"), ("white", INK))], names,
+        ax.legend([Line2D([], [], marker="|", ls="", color=MUTED, ms=10, mew=2.5),
+                   Line2D([], [], marker="o", ls="", color=BLUE, ms=7),
+                   Line2D([], [], marker="o", ls="", color="white", mec=INK, ms=7)], names,
                   loc="lower right", fontsize=8, handletextpad=0.2)
     save(fig, out, "screen_design", "Same cell line, two screens: the genes perturbed decide "
          "what can be measured",

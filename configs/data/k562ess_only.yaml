@@ -1,0 +1,70 @@
+# K562 essential alone, for the calibration and spread-metric measurement.
+#
+# Why a config of its own rather than replogle_2022.yaml with --lines. The loader holds every
+# context the config names at once, and the cost is cells x genes x contexts: the three-context
+# Replogle config pulls in the 1.99M-cell genome-wide file as well, which is 16 GB resident
+# before anything is scored and has nothing to do with this question. Same reason
+# xatlas_only.yaml exists.
+#
+# WHAT IS DIFFERENT FROM replogle_2022.yaml, and both changes matter:
+#
+# 1. `batch` IS DECLARED. The parent config says "no batch column surveyed", which was true when
+#    it was written and is not true: `obs/batch` is an int64 column with 48 distinct values over
+#    all 310,385 cells, verified on the file on 2026-12-31. With it undeclared every arm fell
+#    back to a POOLED difference — `PopulationData.effect_per_batch` returns None without labels,
+#    deliberately, so the fallback is visible rather than silent — which is the same fault that
+#    cost this project every closed-form number reported on 27 Dec. Declaring it turns
+#    batch-matched differencing on for the arms' training effects.
+#
+#    It does NOT change the spread metrics, and it is worth saying why rather than leaving it to
+#    be assumed: those are computed on cell POPULATIONS referenced to the control population, and
+#    a change to how an effect is differenced changes only the mean a prediction is shifted to.
+#    Every metric in geneflow.evaluation.distributional is invariant to adding a constant to
+#    every cell. There is a test for that (tests/test_distributional_arms.py).
+#
+# 2. All 10,691 control cells are kept, against the parent's 5,000. The control POPULATION is the
+#    reference for every delta spread metric, so its covariance is estimated from this pool and
+#    halving it halves nothing else. 10,691 x 8,563 in float32 is 0.37 GB, which is affordable.
+data:
+  name: k562ess_only
+  root: /work3/s225191/vcc/data/public
+  format: h5ad
+  control_label: control
+
+  cell_lines:
+    K562_essential: { path: replogle_2022_k562_essential.h5ad }   # 310,385 x 8,563, 2,058 perts
+
+  obs_keys:
+    target_gene: perturbation      # `gene` holds the same 2,058 categories, labelled
+                                   # 'non-targeting' instead of 'control'; either works, and
+                                   # the pair must agree with control_label above
+    cell_line: null                # constant per file; the context comes from the key above
+    batch: batch                   # 48 values, int64; see note 1
+
+  var_keys:
+    index: symbol
+    ensembl_column: ensembl_id
+    feature_space: symbol
+
+  read:
+    chunk_size: 10000
+    max_cells_per_group: 200
+    max_control_cells: 10691       # every control cell in the file; see note 2
+    min_cells_per_group: 20
+
+  # Raw counts on disk, so normalisation happens at load. No z-scoring: that would subtract a
+  # same-batch control mean per cell, which is a different claim from the one the spread metrics
+  # make and would flatten exactly the cell-to-cell structure they are there to measure.
+  preprocessing:
+    target_sum: 1.0e4
+    log1p: true
+    zscore_against_ntc: false
+
+  latents:
+    basis: data/latents/basis
+    cache: data/latents/k562ess_only
+    key: auto
+
+# No split block: a single-context config defaults to held_out_perturbation, which is what this
+# is. Naming leave_one_line_out here would be refused outright, and naming the right one adds
+# nothing.

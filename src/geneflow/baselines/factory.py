@@ -15,6 +15,7 @@ import numpy as np
 from geneflow.baselines.additive import AdditiveEffectBaseline, LinearEffectBaseline
 from geneflow.baselines.bilinear import BilinearPredictor
 from geneflow.baselines.control_mean import ControlMeanBaseline
+from geneflow.baselines.mean_effect import MeanEffectBaseline
 from geneflow.baselines.neighbour import GeneSimilarity, NearestPerturbationBaseline
 from geneflow.models.predictor import GeneFlowPredictor, PerturbationPredictor
 
@@ -22,9 +23,16 @@ from geneflow.models.predictor import GeneFlowPredictor, PerturbationPredictor
 MODEL_KINDS = (
     "geneflow",
     "control_mean",
+    # Between control_mean and additive: predicts an effect, but the same one for every gene.
+    "mean_effect",
     "additive",
     "linear",
     "bilinear",
+    # Dhruva's residual form of each: the mean effect as an explicit unpenalised term, with the
+    # knowledge layer fitted on what is left. Not equivalent to the plain arm with an intercept,
+    # because a penalty shrinks the whole solution including the part reproducing the mean.
+    "residual_linear",
+    "residual_bilinear",
     "nearest_neighbour",
 )
 
@@ -62,12 +70,35 @@ def build_baseline(
     if kind == "control_mean":
         return ControlMeanBaseline(mode=options.get("mode", "cells"), seed=seed)
 
+    if kind == "mean_effect":
+        return MeanEffectBaseline(per_line=bool(options.get("per_line", False)), seed=seed)
+
     if kind == "additive":
         return AdditiveEffectBaseline(
             pool=options.get("pool", "mean"),
             shrinkage=options.get("shrinkage", 0.0),
             fallback=options.get("fallback", "global"),
             clip_min=clip_min,
+            seed=seed,
+        )
+
+    if kind in ("residual_linear", "residual_bilinear"):
+        from geneflow.baselines.residual import ResidualBaseline, effect_by_target_gene
+
+        inner_kind = kind.removeprefix("residual_")
+        inner = build_baseline(
+            inner_kind,
+            # The inner arm reads its OWN block, so residual_linear and linear share a penalty
+            # setting rather than silently diverging. The residual block may override it.
+            {inner_kind: {**dict(options), **dict((cfg or {}).get(inner_kind, {}))}},
+            gene_features=gene_features,
+            similarity=similarity,
+            seed=seed,
+        )
+        return ResidualBaseline(
+            inner,
+            effect_by_target_gene,  # both inner arms key effect_for by gene symbol
+            per_line=bool(options.get("per_line", True)),
             seed=seed,
         )
 

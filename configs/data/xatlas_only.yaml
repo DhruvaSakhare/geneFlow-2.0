@@ -1,0 +1,45 @@
+# X-Atlas/Orion's two lines ALONE, read from the converted h5ad files rather than the 332 source
+# parquet files. Written for the calibrated-metric work, which needs CELLS (it halves each
+# perturbation's cells to build the technical duplicate) and so cannot use the prebuilt
+# per-perturbation effect files the layer-matrix jobs read.
+#
+# This is the xatlas entry of configs/data/seven_context_full.yaml copied verbatim and declared on
+# its own, so a run here lands on THIS line's own gene axis instead of the seven-context
+# intersection. That is deliberate: the calibration measures a metric's dynamic range within one
+# line, and nothing is compared across the declared datasets, so narrowing the axis to six
+# thousand shared genes would only throw away the panel these files were converted against.
+#
+# DEPTH IS THE WHOLE POINT OF RUNNING THESE TWO. The conversion caps each perturbation at 50
+# cells (median 38 for HCT116, 34 for HEK293T), so roughly 25 cells stand behind each half of a
+# technical duplicate. H1 had ~200. If the calibrated metrics still resolve something here, the
+# earlier "the X-Atlas lines are unmeasurable" reading was a metric artefact; if their dynamic
+# range collapses, the lines really are underpowered and no metric will rescue them.
+datasets:
+  xatlas:
+    data:
+      name: xatlas
+      root: /work3/s225191/geneflow2/data/xatlas_full
+      format: h5ad
+      control_label: Non-Targeting
+      cell_lines:
+        HCT116:  { path: HCT116.h5ad }     # 895,067 x 4,000, 18,293 perturbations, 109 batches
+        HEK293T: { path: HEK293T.h5ad }    # 934,413 x 4,000, 18,311 perturbations, 223 batches
+      obs_keys:
+        target_gene: gene_target
+        cell_line: null
+        batch: sample
+      var_keys:
+        index: symbol
+        feature_space: symbol
+      read:
+        chunk_size: 5000
+        max_cells_per_group: 200
+        min_cells_per_group: 20
+      preprocessing:
+        target_sum: 1.0e4
+        log1p: true
+        n_highly_variable: 4000
+      latents:
+        basis: /work3/s225191/geneflow2/data/latents/basis_xatlas_only
+        cache: /work3/s225191/geneflow2/data/latents
+        key: auto

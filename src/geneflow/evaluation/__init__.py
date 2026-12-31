@@ -18,11 +18,14 @@ from geneflow.evaluation.cell_eval import (
 )
 from geneflow.evaluation.evaluate import evaluate_context, evaluate_split
 from geneflow.evaluation.metrics import (
+    check_metric_convention,
     delta_correlation,
     differential_expression_overlap,
     perturbation_discrimination,
+    perturbation_discrimination_score,
     population_wasserstein,
     score_populations,
+    wasserstein_similarity,
 )
 from geneflow.evaluation.predictions import (
     PredictionSet,
@@ -61,7 +64,10 @@ __all__ = [
     "population_wasserstein",
     "delta_correlation",
     "differential_expression_overlap",
+    "check_metric_convention",
     "perturbation_discrimination",
+    "perturbation_discrimination_score",
+    "wasserstein_similarity",
     "score_populations",
     "ContextSummary",
     "dataset_summary",

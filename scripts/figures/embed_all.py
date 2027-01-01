@@ -23,6 +23,7 @@ stored as codes and names so that four million strings do not have to be.
 from __future__ import annotations
 
 import argparse
+import os
 import time
 from pathlib import Path
 
@@ -452,9 +453,14 @@ def main() -> int:
     keep = np.flatnonzero(unique)
     inner = pcs[keep]
     seeded = len(keep) <= 400_000
+    # Not -1: umap would ask numba for every core on the node, while NUMBA_NUM_THREADS holds it to
+    # the cores the job was given. K562 genome-wide segfaulted twice in the layout on that
+    # mismatch; the job's own thread count is the number to use.
+    threads = int(os.environ.get("NUMBA_NUM_THREADS") or 0) or -1
+    say(f"umap on {len(keep):,} cells, seeded={seeded}, threads={1 if seeded else threads}")
     reducer = UMAP(n_neighbors=15, min_dist=0.3,
                    random_state=args.seed if seeded else None,
-                   n_jobs=1 if seeded else -1, verbose=False)
+                   n_jobs=1 if seeded else threads, verbose=False)
     picture = reducer.fit_transform(inner)
     say(f"umap done on {len(keep):,} cells (seeded={seeded})")
 

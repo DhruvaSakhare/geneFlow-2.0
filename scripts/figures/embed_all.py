@@ -352,6 +352,8 @@ def main() -> int:
     parser.add_argument("--effects", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--sample", type=int, default=200_000, help="cells behind the basis")
+    parser.add_argument("--sample-bytes", type=float, default=4e9,
+                        help="memory the basis sample may take where the file stores X dense")
     parser.add_argument("--blocks", type=int, default=400, help="blocks the sample is drawn in")
     parser.add_argument("--genes", type=int, default=2000)
     parser.add_argument("--block", type=int, default=50_000, help="cells projected at a time")
@@ -394,7 +396,15 @@ def main() -> int:
     say(f"{unique.sum():,} cells of {n:,} rows, {width:,} genes on the axis")
 
     # ---- the basis
-    rows = sample_rows(unique, args.sample, args.blocks, rng)
+    # A dense file hands over every zero as well, so on a wide axis the sample is sized by the
+    # memory it takes rather than by a round number of cells. H1 is 18,080 genes wide, and
+    # 160,000 of its cells densely is 11.5 GB before scanpy copies it.
+    size = args.sample
+    if not parquet and isinstance(handles[0]["X"], h5py.Dataset):
+        size = min(size, max(int(args.sample_bytes // (4 * width)), 20_000))
+        if size < args.sample:
+            say(f"basis sample held to {size:,} cells: {width:,} genes stored dense")
+    rows = sample_rows(unique, size, args.blocks, rng)
     say(f"basis sample: {len(rows):,} cells in up to {args.blocks} blocks")
     if parquet:
         per_file = np.cumsum([0, *sizes])

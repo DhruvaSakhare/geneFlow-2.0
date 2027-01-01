@@ -360,6 +360,8 @@ def main() -> int:
     parser.add_argument("--block", type=int, default=50_000, help="cells projected at a time")
     parser.add_argument("--group", type=int, default=250, help="genes projected at a time (csc)")
     parser.add_argument("--max-cells", type=int, default=0, help="0 embeds every cell")
+    parser.add_argument("--seed-umap", choices=("auto", "yes", "no"), default="auto",
+                        help="auto seeds lines up to 400,000 cells; a fixed seed runs on one core")
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
     line = LINES[args.line]
@@ -452,7 +454,7 @@ def main() -> int:
 
     keep = np.flatnonzero(unique)
     inner = pcs[keep]
-    seeded = len(keep) <= 400_000
+    seeded = len(keep) <= 400_000 if args.seed_umap == "auto" else args.seed_umap == "yes"
     # Not -1: umap would ask numba for every core on the node, while NUMBA_NUM_THREADS holds it to
     # the cores the job was given. K562 genome-wide segfaulted twice in the layout on that
     # mismatch; the job's own thread count is the number to use.

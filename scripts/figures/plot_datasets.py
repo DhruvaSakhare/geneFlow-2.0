@@ -455,10 +455,13 @@ def drivers(data: Path, out: Path) -> None:
     axes[0].set_xticks(range(len(columns)), [c for _, c in columns], color=INK)
     axes[0].spines[:].set_visible(False)
     axes[0].set_title("Share of variation explained")
+    summary = load_summaries(data)
     for y, k in enumerate(keys):
         values = files[k]["mixing_batch"]
+        groups = int(summary[k]["n_batches_total"])
         axes[1].plot(np.nanmean(values), y, "o", color=BLUE, ms=9, mec="white", mew=1.5)
-        axes[1].annotate(f"{np.nanmean(values):.1f}", (np.nanmean(values), y), (8, 0),
+        axes[1].annotate(f"{np.nanmean(values):.1f} ({groups} batches)",
+                         (np.nanmean(values), y), (8, 0),
                          textcoords="offset points", va="center", fontsize=8.5)
         if "mixing_channel" in files[k]:
             m = np.nanmean(files[k]["mixing_channel"])
@@ -471,10 +474,13 @@ def drivers(data: Path, out: Path) -> None:
     row_labels(axes[0], keys)
     axes[0].grid(False)
     save(fig, out, "variation_drivers", "What separates cells within a line",
-         "Left: share of variance across the first 50 principal components; the columns overlap, "
-         "so they do not add up. Right: how often a cell's 30\nnearest neighbours come from its "
-         "own batch, relative to random mixing (dashed line, 1). Random sample, about 25,000 "
-         "cells per line.")
+         "Every cell of every line. Left: share of variance across the first 50 principal "
+         "components; the columns overlap, so they do not add up, and they are comparable between "
+         "lines. Right: how often a cell's 15 nearest neighbours come from its own batch, against "
+         "random mixing (dashed line, 1). That ratio is NOT comparable between lines: a line split "
+         "into 223 batches has a far smaller share to beat than one split into 3, and a line with "
+         "more cells has its own batch packed more densely around each cell. Read it within a "
+         "line, and against the batch column on the left, which is comparable.")
 
 
 def main() -> int:
